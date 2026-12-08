@@ -153,7 +153,10 @@ def clean_keyword(text: str) -> str:
 # ---------------------------------------------------------------------- the bot
 class TrailerBot(discord.Client):
     def __init__(self, config: dict):
-        super().__init__(intents=discord.Intents.default())
+        # No pings unless a message opts in (trailer posts pass their own allowed_mentions).
+        # Stops users from making the bot ping a role or @everyone with text it echoes back.
+        super().__init__(intents=discord.Intents.default(),
+                         allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
         self.config = config
         self.tmdb_key = os.getenv("TMDB_API_KEY", "").strip() or None
@@ -213,6 +216,11 @@ class TrailerBot(discord.Client):
         elif info.owner:
             self.owner_ids.add(info.owner.id)
         register_commands(self)
+        try:
+            # Here rather than in on_ready, which runs again on every reconnect.
+            await self.tree.sync()  # global; can take a few minutes to appear the first time
+        except discord.HTTPException as exc:
+            log.warning("Couldn't sync slash commands: %s", exc)
 
         from web import create_app
         self.web_runner = web.AppRunner(create_app(self))
@@ -237,10 +245,6 @@ class TrailerBot(discord.Client):
 
     async def on_ready(self):
         log.info("Logged in as %s in %d server(s)", self.user, len(self.guilds))
-        try:
-            await self.tree.sync()  # global; can take a few minutes to appear the first time
-        except discord.HTTPException as exc:
-            log.warning("Couldn't sync slash commands: %s", exc)
 
     # ------------------------------------------------------------------ trailer checks
     @tasks.loop(minutes=15)
@@ -340,7 +344,9 @@ class TrailerBot(discord.Client):
                                         "Give the bot View Channel, Send Messages and Embed Links there.")
                 return posted
             except discord.HTTPException as exc:
-                log.warning("Post to guild %s failed: %s", guild["guild_id"], exc)
+                # Record it as failed so it isn't retried on every check.
+                log.warning("Post of %s to guild %s failed: %s", video["video_id"], guild["guild_id"], exc)
+                self.db.record_post(guild["guild_id"], video["video_id"], ok=False)
                 continue
             self.db.record_post(guild["guild_id"], video["video_id"], ok=True)
             posted += 1
@@ -392,19 +398,32 @@ class TrailerBot(discord.Client):
 
     @tasks.loop(minutes=10)
     async def digest_loop(self):
+        # An exception escaping a tasks.loop stops it for good, so nothing may escape.
+        try:
+            await self.run_digests()
+        except Exception:
+            log.exception("Weekly releases loop failed")
+
+    async def run_digests(self) -> None:
         if not self.tmdb_key:
             return
         for guild in self.db.active_guilds():
-            if self.get_guild(guild["guild_id"]) is None:
-                continue
-            local = datetime.now(guild_tz(guild))
-            if not digest_due(guild, local):
-                continue
-            today = local.date().isoformat()
-            result = await self.send_digest(guild)
-            if result != "tmdb_failed":  # TMDB hiccups are retried on the next loop
-                self.db.set_last_digest(guild["guild_id"], today)
-            log.info("Weekly releases for guild %s: %s", guild["guild_id"], result)
+            try:
+                await self.digest_for(guild)
+            except Exception:  # one bad server shouldn't stop the rest
+                log.exception("Weekly releases for guild %s failed", guild["guild_id"])
+
+    async def digest_for(self, guild: dict) -> None:
+        if self.get_guild(guild["guild_id"]) is None:
+            return
+        local = datetime.now(guild_tz(guild))
+        if not digest_due(guild, local):
+            return
+        today = local.date().isoformat()
+        result = await self.send_digest(guild)
+        if result != "tmdb_failed":  # TMDB hiccups are retried on the next loop
+            self.db.set_last_digest(guild["guild_id"], today)
+        log.info("Weekly releases for guild %s: %s", guild["guild_id"], result)
 
     @digest_loop.before_loop
     async def before_digest(self):

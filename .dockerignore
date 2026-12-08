@@ -5,3 +5,7 @@ state.json
 __pycache__/
 .git/
 run.bat
+tests/
+pytest.ini
+requirements-dev.txt
+.pytest_cache/

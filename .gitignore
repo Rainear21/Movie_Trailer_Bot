@@ -4,3 +4,4 @@ data/
 state.json
 state.tmp
 __pycache__/
+.pytest_cache/

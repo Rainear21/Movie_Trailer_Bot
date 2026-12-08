@@ -139,6 +139,13 @@ have stopped working. To get an email when that happens, create a free HTTP moni
 - Each trailer is posted at most once per server, even if YouTube and TMDB both list it.
 - Trailers older than `max_age_days` (in `config.json`) are ignored.
 
+## Running the tests
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
+
 ## Security notes
 
 - Only people with **Manage Server** can change a server's settings. This is checked
