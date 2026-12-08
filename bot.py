@@ -72,6 +72,23 @@ def genres_ok(guild: dict, genres: list[int]) -> bool:
     return not exclude & set(genres)
 
 
+def trailer_rank(video: dict) -> tuple:
+    """Higher is better: a full trailer over a teaser, official over not, then the newest."""
+    t = video["title"].lower()
+    return ("trailer" in t, "teaser" not in t, "official" in t,
+            video.get("published") or video.get("discovered_at") or "")
+
+
+def best_per_movie(videos: list[dict]) -> dict[str, dict]:
+    """movie key -> the one trailer to post for that movie."""
+    best: dict[str, dict] = {}
+    for v in videos:
+        key = v["movie_key"]
+        if key not in best or trailer_rank(v) > trailer_rank(best[key]):
+            best[key] = v
+    return best
+
+
 def video_matches(guild: dict, video: dict, keys: set[str]) -> bool:
     via = video["sources"] & keys
     if not via:
@@ -153,7 +170,10 @@ def clean_keyword(text: str) -> str:
 # ---------------------------------------------------------------------- the bot
 class TrailerBot(discord.Client):
     def __init__(self, config: dict):
-        super().__init__(intents=discord.Intents.default())
+        # No pings unless a message opts in (trailer posts pass their own allowed_mentions).
+        # Stops users from making the bot ping a role or @everyone with text it echoes back.
+        super().__init__(intents=discord.Intents.default(),
+                         allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
         self.config = config
         self.tmdb_key = os.getenv("TMDB_API_KEY", "").strip() or None
@@ -213,6 +233,11 @@ class TrailerBot(discord.Client):
         elif info.owner:
             self.owner_ids.add(info.owner.id)
         register_commands(self)
+        try:
+            # Here rather than in on_ready, which runs again on every reconnect.
+            await self.tree.sync()  # global; can take a few minutes to appear the first time
+        except discord.HTTPException as exc:
+            log.warning("Couldn't sync slash commands: %s", exc)
 
         from web import create_app
         self.web_runner = web.AppRunner(create_app(self))
@@ -237,10 +262,6 @@ class TrailerBot(discord.Client):
 
     async def on_ready(self):
         log.info("Logged in as %s in %d server(s)", self.user, len(self.guilds))
-        try:
-            await self.tree.sync()  # global; can take a few minutes to appear the first time
-        except discord.HTTPException as exc:
-            log.warning("Couldn't sync slash commands: %s", exc)
 
     # ------------------------------------------------------------------ trailer checks
     @tasks.loop(minutes=15)
@@ -293,7 +314,7 @@ class TrailerBot(discord.Client):
 
     async def classify(self, videos: list[dict]) -> None:
         """Label new YouTube trailers as movie or series, with genres, for the server filters."""
-        seen: dict[str, tuple[str, list[int]]] = {}
+        seen: dict[str, tuple[str, list[int], str | None]] = {}
         for v in videos:
             if v["media_type"]:
                 continue
@@ -303,9 +324,9 @@ class TrailerBot(discord.Client):
                     seen[key] = await tmdb_classify(self.session, self.tmdb_key, v["title"])
                 except Exception as exc:
                     log.debug("Couldn't classify %r: %s", v["title"], exc)
-                    seen[key] = ("unknown", [])
-            media_type, genres = seen[key]
-            self.db.set_classification(v["video_id"], media_type, genres)
+                    seen[key] = ("unknown", [], None)
+            media_type, genres, movie_key = seen[key]
+            self.db.set_classification(v["video_id"], media_type, genres, movie_key)
             if media_type == "tv":
                 log.info("Labelled as a series: %s", v["title"])
 
@@ -320,11 +341,17 @@ class TrailerBot(discord.Client):
         keys = guild_source_keys(guild, cache, self.tmdb_on)
         limit = int(self.config.get("max_posts_per_check", 10))
         role = guild["ping_role_id"]
+        # One trailer per movie: the same trailer is often on several channels and TMDB,
+        # and a movie can get a teaser, trailer and international trailer on the same day.
+        cooldown = int(self.config.get("movie_cooldown_days", 7))
+        recent = self.db.recent_movie_keys(guild["guild_id"], cooldown) if cooldown > 0 else set()
+        matching = [v for v in candidates if video_matches(guild, v, keys)]
+        best = best_per_movie(matching)
         posted = 0
-        for video in candidates:
+        for video in matching:
             if posted >= limit:
                 break
-            if not video_matches(guild, video, keys):
+            if cooldown > 0 and (video["movie_key"] in recent or best[video["movie_key"]] is not video):
                 continue
             followers = list(self.db.followers_matching(
                 guild["guild_id"], f"{video['title']} {video['source_name']}"))[:MAX_FOLLOWER_PINGS]
@@ -340,9 +367,12 @@ class TrailerBot(discord.Client):
                                         "Give the bot View Channel, Send Messages and Embed Links there.")
                 return posted
             except discord.HTTPException as exc:
-                log.warning("Post to guild %s failed: %s", guild["guild_id"], exc)
+                # Record it as failed so it isn't retried on every check.
+                log.warning("Post of %s to guild %s failed: %s", video["video_id"], guild["guild_id"], exc)
+                self.db.record_post(guild["guild_id"], video["video_id"], ok=False)
                 continue
             self.db.record_post(guild["guild_id"], video["video_id"], ok=True)
+            recent.add(video["movie_key"])
             posted += 1
             await asyncio.sleep(1)
         if posted:
@@ -392,19 +422,32 @@ class TrailerBot(discord.Client):
 
     @tasks.loop(minutes=10)
     async def digest_loop(self):
+        # An exception escaping a tasks.loop stops it for good, so nothing may escape.
+        try:
+            await self.run_digests()
+        except Exception:
+            log.exception("Weekly releases loop failed")
+
+    async def run_digests(self) -> None:
         if not self.tmdb_key:
             return
         for guild in self.db.active_guilds():
-            if self.get_guild(guild["guild_id"]) is None:
-                continue
-            local = datetime.now(guild_tz(guild))
-            if not digest_due(guild, local):
-                continue
-            today = local.date().isoformat()
-            result = await self.send_digest(guild)
-            if result != "tmdb_failed":  # TMDB hiccups are retried on the next loop
-                self.db.set_last_digest(guild["guild_id"], today)
-            log.info("Weekly releases for guild %s: %s", guild["guild_id"], result)
+            try:
+                await self.digest_for(guild)
+            except Exception:  # one bad server shouldn't stop the rest
+                log.exception("Weekly releases for guild %s failed", guild["guild_id"])
+
+    async def digest_for(self, guild: dict) -> None:
+        if self.get_guild(guild["guild_id"]) is None:
+            return
+        local = datetime.now(guild_tz(guild))
+        if not digest_due(guild, local):
+            return
+        today = local.date().isoformat()
+        result = await self.send_digest(guild)
+        if result != "tmdb_failed":  # TMDB hiccups are retried on the next loop
+            self.db.set_last_digest(guild["guild_id"], today)
+        log.info("Weekly releases for guild %s: %s", guild["guild_id"], result)
 
     @digest_loop.before_loop
     async def before_digest(self):

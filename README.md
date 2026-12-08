@@ -138,6 +138,18 @@ have stopped working. To get an email when that happens, create a free HTTP moni
 - A server only gets trailers found **after** it picked its channel.
 - Each trailer is posted at most once per server, even if YouTube and TMDB both list it.
 - Trailers older than `max_age_days` (in `config.json`) are ignored.
+- Only one trailer per movie is posted per server within `movie_cooldown_days` (7 by default,
+  in `config.json`). This covers the same trailer uploaded to several channels, and a movie
+  getting a teaser, trailer and international trailer at once: the bot posts the best one
+  (a full official trailer over a teaser, newest first). Movies are matched by their TMDB id
+  when TMDB is set up, otherwise by the movie name in the video title. Set it to `0` to turn this off.
+
+## Running the tests
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
 
 ## Security notes
 

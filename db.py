@@ -7,6 +7,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sources import title_movie_key, tmdb_movie_key
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS guilds (
     guild_id         INTEGER PRIMARY KEY,
@@ -40,7 +42,8 @@ CREATE TABLE IF NOT EXISTS videos (
     seeded        INTEGER NOT NULL,
     release_date  TEXT,
     media_type    TEXT,
-    genres        TEXT
+    genres        TEXT,
+    movie_key     TEXT
 );
 CREATE INDEX IF NOT EXISTS videos_discovered ON videos(discovered_at);
 CREATE TABLE IF NOT EXISTS posts (
@@ -89,6 +92,7 @@ MIGRATIONS = [
     ("guilds", "last_digest", "TEXT"),
     ("videos", "media_type", "TEXT"),
     ("videos", "genres", "TEXT"),
+    ("videos", "movie_key", "TEXT"),
 ]
 
 # Settings a server admin can change: name -> kind.
@@ -225,20 +229,21 @@ class Database:
                     self.conn.execute("UPDATE videos SET sources=? WHERE video_id=?",
                                       (json.dumps(sorted(srcs)), t.video_id))
                     if t.source_key == "tmdb":  # TMDB only lists movies, and knows the genres
-                        self.conn.execute("UPDATE videos SET media_type='movie', genres=? WHERE video_id=?",
-                                          (json.dumps(t.extra.get("genres", [])), t.video_id))
+                        self.conn.execute(
+                            "UPDATE videos SET media_type='movie', genres=?, movie_key=? WHERE video_id=?",
+                            (json.dumps(t.extra.get("genres", [])), self._movie_key(t), t.video_id))
                 continue
             # First time we see a source, its back catalogue is recorded but never posted.
             seeded = t.source_key not in initialized or (t.published is not None and t.published < cutoff)
             is_tmdb = t.source_key == "tmdb"
             self.conn.execute(
                 "INSERT INTO videos (video_id, title, url, source_name, sources, published, discovered_at,"
-                " seeded, release_date, media_type, genres) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " seeded, release_date, media_type, genres, movie_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (t.video_id, t.title, t.url, t.source_name, json.dumps([t.source_key]),
                  t.published.isoformat(timespec="seconds") if t.published else None,
                  found_at, int(seeded), t.extra.get("release_date"),
                  "movie" if is_tmdb else None,
-                 json.dumps(t.extra.get("genres", [])) if is_tmdb else None))
+                 json.dumps(t.extra.get("genres", [])) if is_tmdb else None, self._movie_key(t)))
             if not seeded:
                 fresh.append({"video_id": t.video_id, "title": t.title,
                               "media_type": "movie" if is_tmdb else None})
@@ -247,9 +252,17 @@ class Database:
         self.conn.commit()
         return fresh
 
-    def set_classification(self, video_id: str, media_type: str, genres: list[int]) -> None:
-        self.conn.execute("UPDATE videos SET media_type=?, genres=? WHERE video_id=?",
-                          (media_type, json.dumps(genres), video_id))
+    @staticmethod
+    def _movie_key(t) -> str:
+        """Which movie a trailer belongs to: TMDB's id when known, else a key from its title."""
+        if t.source_key == "tmdb" and t.extra.get("tmdb_id"):
+            return tmdb_movie_key("movie", t.extra["tmdb_id"])
+        return title_movie_key(t.title)
+
+    def set_classification(self, video_id: str, media_type: str, genres: list[int],
+                           movie_key: str | None = None) -> None:
+        self.conn.execute("UPDATE videos SET media_type=?, genres=?, movie_key=COALESCE(?, movie_key)"
+                          " WHERE video_id=?", (media_type, json.dumps(genres), movie_key, video_id))
         self.conn.commit()
 
     def candidates_for(self, guild: dict, window_hours: int = 48) -> list[dict]:
@@ -265,8 +278,17 @@ class Database:
             d = dict(r)
             d["sources"] = set(json.loads(d["sources"]))
             d["genres"] = json.loads(d["genres"]) if d.get("genres") else []
+            d["movie_key"] = d.get("movie_key") or title_movie_key(d["title"])
             out.append(d)
         return out
+
+    def recent_movie_keys(self, guild_id: int, days: int) -> set[str]:
+        """Movies that got a trailer posted in this server in the last `days` days."""
+        rows = self.conn.execute(
+            """SELECT v.movie_key, v.title FROM posts p JOIN videos v ON v.video_id=p.video_id
+               WHERE p.guild_id=? AND p.ok=1 AND p.posted_at > ?""",
+            (guild_id, now_iso(-timedelta(days=days)))).fetchall()
+        return {r["movie_key"] or title_movie_key(r["title"]) for r in rows}
 
     def record_post(self, guild_id: int, video_id: str, ok: bool) -> None:
         self.conn.execute("INSERT OR REPLACE INTO posts VALUES (?,?,?,?)",

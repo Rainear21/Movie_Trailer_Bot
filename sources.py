@@ -293,25 +293,36 @@ def guess_title(video_title: str) -> str:
 _SERIES_HINT = re.compile(r"\b(season\s*\d+|series|episode|docuseries|miniseries|anime)\b", re.I)
 
 
+def title_movie_key(video_title: str) -> str:
+    """Fallback movie key from a trailer title, used when TMDB can't identify the movie."""
+    return "title:" + re.sub(r"[^a-z0-9]+", " ", guess_title(video_title).lower()).strip()
+
+
+def tmdb_movie_key(media_type: str, tmdb_id) -> str:
+    return f"tmdb:{media_type}:{tmdb_id}"
+
+
 def looks_like_series(video_title: str) -> bool:
     return bool(_SERIES_HINT.search(video_title))
 
 
-async def tmdb_classify(session, api_key: str | None, video_title: str) -> tuple[str, list[int]]:
-    """Return ('movie' | 'tv' | 'unknown', TMDB genre ids) for a YouTube trailer title."""
+async def tmdb_classify(session, api_key: str | None,
+                        video_title: str) -> tuple[str, list[int], str | None]:
+    """Return ('movie' | 'tv' | 'unknown', TMDB genre ids, movie key or None) for a trailer title."""
     if looks_like_series(video_title):
-        return "tv", []
+        return "tv", [], None
     if not api_key:
-        return "unknown", []
+        return "unknown", [], None
     query = guess_title(video_title)
     if len(query) < 2:
-        return "unknown", []
+        return "unknown", [], None
     data = await tmdb_get(session, api_key, "/search/multi", query=query,
                           include_adult="false", language="en-US", page=1)
     for result in data.get("results", []):
         if result.get("media_type") in ("movie", "tv"):
-            return result["media_type"], list(result.get("genre_ids", []))
-    return "unknown", []
+            return (result["media_type"], list(result.get("genre_ids", [])),
+                    tmdb_movie_key(result["media_type"], result["id"]) if result.get("id") else None)
+    return "unknown", [], None
 
 
 async def tmdb_media_type(session, api_key: str | None, video_title: str) -> str:

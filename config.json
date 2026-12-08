@@ -2,6 +2,7 @@
   "poll_minutes": 15,
   "max_age_days": 7,
   "max_posts_per_check": 10,
+  "movie_cooldown_days": 7,
   "default_timezone": "America/Los_Angeles",
   "include_keywords": [
     "trailer",
