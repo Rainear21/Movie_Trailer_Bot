@@ -72,6 +72,23 @@ def genres_ok(guild: dict, genres: list[int]) -> bool:
     return not exclude & set(genres)
 
 
+def trailer_rank(video: dict) -> tuple:
+    """Higher is better: a full trailer over a teaser, official over not, then the newest."""
+    t = video["title"].lower()
+    return ("trailer" in t, "teaser" not in t, "official" in t,
+            video.get("published") or video.get("discovered_at") or "")
+
+
+def best_per_movie(videos: list[dict]) -> dict[str, dict]:
+    """movie key -> the one trailer to post for that movie."""
+    best: dict[str, dict] = {}
+    for v in videos:
+        key = v["movie_key"]
+        if key not in best or trailer_rank(v) > trailer_rank(best[key]):
+            best[key] = v
+    return best
+
+
 def video_matches(guild: dict, video: dict, keys: set[str]) -> bool:
     via = video["sources"] & keys
     if not via:
@@ -297,7 +314,7 @@ class TrailerBot(discord.Client):
 
     async def classify(self, videos: list[dict]) -> None:
         """Label new YouTube trailers as movie or series, with genres, for the server filters."""
-        seen: dict[str, tuple[str, list[int]]] = {}
+        seen: dict[str, tuple[str, list[int], str | None]] = {}
         for v in videos:
             if v["media_type"]:
                 continue
@@ -307,9 +324,9 @@ class TrailerBot(discord.Client):
                     seen[key] = await tmdb_classify(self.session, self.tmdb_key, v["title"])
                 except Exception as exc:
                     log.debug("Couldn't classify %r: %s", v["title"], exc)
-                    seen[key] = ("unknown", [])
-            media_type, genres = seen[key]
-            self.db.set_classification(v["video_id"], media_type, genres)
+                    seen[key] = ("unknown", [], None)
+            media_type, genres, movie_key = seen[key]
+            self.db.set_classification(v["video_id"], media_type, genres, movie_key)
             if media_type == "tv":
                 log.info("Labelled as a series: %s", v["title"])
 
@@ -324,11 +341,17 @@ class TrailerBot(discord.Client):
         keys = guild_source_keys(guild, cache, self.tmdb_on)
         limit = int(self.config.get("max_posts_per_check", 10))
         role = guild["ping_role_id"]
+        # One trailer per movie: the same trailer is often on several channels and TMDB,
+        # and a movie can get a teaser, trailer and international trailer on the same day.
+        cooldown = int(self.config.get("movie_cooldown_days", 7))
+        recent = self.db.recent_movie_keys(guild["guild_id"], cooldown) if cooldown > 0 else set()
+        matching = [v for v in candidates if video_matches(guild, v, keys)]
+        best = best_per_movie(matching)
         posted = 0
-        for video in candidates:
+        for video in matching:
             if posted >= limit:
                 break
-            if not video_matches(guild, video, keys):
+            if cooldown > 0 and (video["movie_key"] in recent or best[video["movie_key"]] is not video):
                 continue
             followers = list(self.db.followers_matching(
                 guild["guild_id"], f"{video['title']} {video['source_name']}"))[:MAX_FOLLOWER_PINGS]
@@ -349,6 +372,7 @@ class TrailerBot(discord.Client):
                 self.db.record_post(guild["guild_id"], video["video_id"], ok=False)
                 continue
             self.db.record_post(guild["guild_id"], video["video_id"], ok=True)
+            recent.add(video["movie_key"])
             posted += 1
             await asyncio.sleep(1)
         if posted:
