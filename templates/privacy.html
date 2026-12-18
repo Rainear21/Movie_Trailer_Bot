@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Privacy · {{ bot_name }}{% endblock %}
+{% block content %}
+<div class="card prose">
+  <h1 class="page-title">Privacy policy</h1>
+  <p>{{ bot_name }} posts movie trailers in Discord servers. It stores only what it needs to do that.</p>
+
+  <h2>What is stored</h2>
+  <ul>
+    <li><strong>Server settings:</strong> the server ID, the chosen channel and role, the studios, filters,
+      genres and weekly list options an admin picked.</li>
+    <li><strong>Follows:</strong> when you use <code>/follow</code>, your Discord user ID, the server ID and the
+      name you followed.</li>
+    <li><strong>Post history:</strong> which trailers were posted in which server, for up to 120 days, so nothing
+      is posted twice.</li>
+    <li><strong>Dashboard logins:</strong> when you log in with Discord, your user ID, display name, avatar and
+      the list of servers you can manage. A login lasts 7 days and is then deleted. Your Discord password and
+      access token are never stored.</li>
+  </ul>
+  <p>The bot does not read or store messages, and it does not sell or share data with anyone.</p>
+
+  <h2>Cookies</h2>
+  <p>The dashboard sets one login cookie. There are no tracking or advertising cookies.</p>
+
+  <h2>Other services</h2>
+  <p>Trailer and movie information comes from YouTube and TMDB. The bot sends them movie titles and channel
+    names, never information about you. Login is handled by Discord.</p>
+
+  <h2>Deleting your data</h2>
+  <ul>
+    <li>Use <code>/unfollow</code> to remove a follow.</li>
+    <li>Log out of the dashboard to delete your login.</li>
+    <li>Removing the bot from a server deletes that server's settings, follows and post history.</li>
+  </ul>
+  {% if contact %}<h2>Contact</h2><p>Questions or requests: {{ contact }}</p>{% endif %}
+</div>
+{% endblock %}

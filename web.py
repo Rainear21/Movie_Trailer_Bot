@@ -32,6 +32,13 @@ TIMEZONES = [
     ("Asia/Singapore", "Singapore"), ("Asia/Tokyo", "Japan (Tokyo)"),
     ("Australia/Sydney", "Australia East (Sydney)"), ("Pacific/Auckland", "New Zealand (Auckland)"),
 ]
+# Countries for the weekly releases list (TMDB region codes).
+REGIONS = [
+    ("US", "United States"), ("CA", "Canada"), ("GB", "United Kingdom"), ("IE", "Ireland"),
+    ("AU", "Australia"), ("NZ", "New Zealand"), ("DE", "Germany"), ("FR", "France"),
+    ("ES", "Spain"), ("IT", "Italy"), ("NL", "Netherlands"), ("SE", "Sweden"),
+    ("BR", "Brazil"), ("MX", "Mexico"), ("IN", "India"), ("JP", "Japan"), ("KR", "South Korea"),
+]
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 HOURS = [(h, f"{(h % 12) or 12} {'AM' if h < 12 else 'PM'}") for h in range(24)]
 
@@ -73,6 +80,7 @@ def render(request: web.Request, template: str, status: int = 200, **ctx) -> web
     ctx.setdefault("user", user)
     ctx.setdefault("is_owner", bool(user and user["user_id"] in bot.owner_ids))
     ctx.setdefault("public_url", bot.public_url)
+    ctx.setdefault("contact", bot.contact)
     ctx.setdefault("bot_name", request.app["bot"].user.name if request.app["bot"].user else "Trailer Bot")
     html = jinja.get_template(template).render(**ctx)
     return web.Response(text=html, content_type="text/html", status=status)
@@ -112,7 +120,11 @@ def check_csrf(request: web.Request, form) -> None:
 
 
 def safe_next(value: str | None) -> str:
-    return value if value and value.startswith("/") and not value.startswith("//") else "/dashboard"
+    """Only allow redirects to a path on this site. Browsers read "/\\host" as "//host"."""
+    if (value and value.startswith("/") and not value.startswith("//") and "\\" not in value
+            and not any(ord(c) < 32 for c in value)):
+        return value
+    return "/dashboard"
 
 
 # ---------------------------------------------------------------------- auth
@@ -157,7 +169,9 @@ async def callback(request: web.Request):
 
     headers = {"Authorization": f"Bearer {token}"}
     async with bot.session.get(f"{DISCORD_API}/users/@me", headers=headers) as resp:
-        user = await resp.json()
+        user = await resp.json() if resp.status == 200 else {}
+    if "id" not in user:
+        return message_page(request, "Login failed", "Discord didn't return your account. Please try again.")
     async with bot.session.get(f"{DISCORD_API}/users/@me/guilds", headers=headers) as resp:
         guilds = await resp.json() if resp.status == 200 else []
 
@@ -253,16 +267,30 @@ async def guild_page(request: web.Request):
     sources = []
     for ref in settings["youtube_channels"]:
         channel_id, handle = normalize_channel_ref(ref)
-        sources.append({"ref": ref, "resolved": bool(channel_id or cache.get(handle.lower()))})
+        status = source_status(bot, ref)
+        sources.append({"ref": ref, "resolved": bool(channel_id or cache.get(handle.lower())),
+                        "error": status["error"] if status and not status["ok"] else None})
     return render(request, "guild.html", guild=guild, settings=settings,
                   channels=postable_channels(guild), roles=pingable_roles(guild),
                   sources=sources, recent=bot.db.recent_posts(guild.id, 10),
                   tmdb_available=bot.tmdb_on, digest_available=bool(bot.tmdb_key),
                   genres=sorted(GENRES.items(), key=lambda g: g[1]),
-                  days=list(enumerate(DAYS)), hours=HOURS, timezones=timezone_choices(settings["timezone"]),
+                  days=list(enumerate(DAYS)), hours=HOURS, regions=region_choices(settings["region"]), timezones=timezone_choices(settings["timezone"]),
                   follows=bot.db.follow_summary(guild.id), csrf=request["user"]["csrf"],
                   defaults=bot.config, notice=request.query.get("notice"),
                   error=request.query.get("error"))
+
+
+def source_status(bot, ref: str) -> dict | None:
+    """How the last check went for a YouTube channel, whatever capitalisation it was saved with."""
+    return next((v for k, v in bot.source_status.items() if k.lower() == ref.lower()), None)
+
+
+def region_choices(current: str):
+    choices = list(REGIONS)
+    if current and current not in dict(choices):
+        choices.insert(0, (current, current))
+    return choices
 
 
 def timezone_choices(current: str):
@@ -329,6 +357,7 @@ async def guild_save(request: web.Request):
         digest_day=parse_int(form.get("digest_day"), 0, 6, settings["digest_day"]),
         digest_hour=parse_int(form.get("digest_hour"), 0, 23, settings["digest_hour"]),
         timezone=valid_timezone(form.get("timezone"), settings["timezone"]),
+        region=form.get("region") if form.get("region") in dict(REGIONS) else settings["region"],
     )
     bot.db.save_guild(settings)
     raise web.HTTPFound(back + "?notice=saved")
@@ -416,9 +445,12 @@ async def admin(request: web.Request):
         })
     servers.sort(key=lambda x: -x["members"])
     poll_next = bot.poll.next_iteration
+    failing = sorted(({"ref": ref, **st} for ref, st in bot.source_status.items() if not st["ok"]),
+                     key=lambda x: x["ref"].lower())
     return render(request, "admin.html", stats=stats, servers=servers,
                   member_total=sum(x["members"] for x in servers),
                   errors=[x for x in servers if x["error"]], last_check=bot.last_check,
+                  failing_sources=failing, source_count=len(bot.source_status),
                   started_at=bot.started_at, next_check=poll_next, healthy=bot.is_healthy(),
                   tmdb=bool(bot.tmdb_key), poll_minutes=bot.poll_minutes,
                   csrf=request["user"]["csrf"], notice=request.query.get("notice"))
@@ -439,6 +471,14 @@ async def admin_check(request: web.Request):
     request.app["background"].add(task := asyncio.create_task(run()))
     task.add_done_callback(request.app["background"].discard)
     raise web.HTTPFound("/admin?notice=check_started")
+
+
+async def privacy(request: web.Request):
+    return render(request, "privacy.html")
+
+
+async def terms(request: web.Request):
+    return render(request, "terms.html")
 
 
 async def health(request: web.Request):
@@ -466,6 +506,8 @@ def create_app(bot) -> web.Application:
     app.router.add_post("/dashboard/{guild_id}/digest", guild_digest_now)
     app.router.add_get("/admin", admin)
     app.router.add_post("/admin/check", admin_check)
+    app.router.add_get("/privacy", privacy)
+    app.router.add_get("/terms", terms)
     app.router.add_get("/healthz", health)
     app.router.add_static("/static", BASE / "static")
     return app
