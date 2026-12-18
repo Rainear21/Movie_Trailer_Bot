@@ -43,3 +43,43 @@ def test_candidates_skip_already_posted_and_failed(tmp_path):
     db.record_post(1, "a", ok=True)
     db.record_post(1, "b", ok=False)
     assert [v["video_id"] for v in db.candidates_for(guild)] == ["c"]
+
+
+def test_removing_a_server_deletes_its_data(tmp_path):
+    db = make_db(tmp_path)
+    for gid in (1, 2):
+        settings = db.get_guild(gid)
+        settings["channel_id"] = 10
+        db.save_guild(settings)
+        db.add_follow(gid, 7, "dune")
+        db.record_post(gid, "a", ok=True)
+    db.delete_guild(1)
+    assert [g["guild_id"] for g in db.all_guilds()] == [2]
+    assert db.user_follows(1, 7) == [] and db.user_follows(2, 7) == ["dune"]
+    assert db._count("SELECT COUNT(*) FROM posts") == 1
+
+
+def test_backup_runs_once_a_day_and_keeps_the_newest(tmp_path):
+    db = make_db(tmp_path)
+    db.add_follow(1, 7, "dune")
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    for day in range(1, 10):
+        (folder / f"trailerbot-2020-01-{day:02d}.db").write_bytes(b"old")
+    target = db.backup(folder, keep=7)
+    assert target and db.backup(folder, keep=7) is None  # second call the same day does nothing
+    names = sorted(p.name for p in folder.iterdir())
+    assert len(names) == 7 and names[-1] == target.name and "trailerbot-2020-01-03.db" not in names
+    copy = Database(target, CONFIG)
+    assert copy.user_follows(1, 7) == ["dune"]
+
+
+def test_region_defaults_to_the_bots_and_is_saved_per_server(tmp_path):
+    db = Database(tmp_path / "r.db", {**CONFIG, "tmdb": {"region": "CA"}})
+    settings = db.get_guild(1)
+    assert settings["region"] == "CA"
+    settings.update(channel_id=10, region="GB")
+    db.save_guild(settings)
+    assert db.get_guild(1)["region"] == "GB"
+    db.conn.execute("UPDATE guilds SET region=NULL")  # servers saved before this setting existed
+    assert db.get_guild(1)["region"] == "CA"

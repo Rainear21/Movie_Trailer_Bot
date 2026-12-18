@@ -71,10 +71,10 @@
       {% if sources %}
       <ul class="chips">
         {% for s in sources %}
-          <li class="{{ 'ok' if s.resolved else 'pending' }}" title="{{ 'Found' if s.resolved else 'Will be looked up on the next check' }}">{{ s.ref }}</li>
+          <li class="{{ 'bad' if s.error else 'ok' if s.resolved else 'pending' }}" title="{{ s.error or ('Found' if s.resolved else 'Will be looked up on the next check') }}">{{ s.ref }}</li>
         {% endfor %}
       </ul>
-      <p class="muted small">Grey ones haven't been checked yet. If one stays grey after a check, its handle is probably wrong.</p>
+      <p class="muted small">Grey ones haven't been checked yet. Red ones failed on the last check: hover to see why. A wrong handle is the usual cause.</p>
       {% endif %}
     </section>
 
@@ -151,6 +151,13 @@
           </select>
         </label>
       </div>
+      <label class="field">
+        <span>Country</span>
+        <select name="region">
+          {% for code, name in regions %}<option value="{{ code }}" {{ "selected" if code == settings.region }}>{{ name }}</option>{% endfor %}
+        </select>
+        <small class="muted">Whose theatrical release dates to use.</small>
+      </label>
       <small class="muted">Posted in the trailer channel above, covering the next 7 days. Your genre filters apply.</small>
     </section>
 

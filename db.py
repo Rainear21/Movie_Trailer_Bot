@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sources import title_movie_key, tmdb_movie_key
+from sources import is_full_trailer, title_movie_key, tmdb_movie_key
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS guilds (
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS guilds (
     digest_hour      INTEGER NOT NULL DEFAULT 10,
     timezone         TEXT NOT NULL DEFAULT 'America/Los_Angeles',
     last_digest      TEXT,
+    region           TEXT,
     configured_at    TEXT,
     last_error       TEXT
 );
@@ -93,6 +94,7 @@ MIGRATIONS = [
     ("videos", "media_type", "TEXT"),
     ("videos", "genres", "TEXT"),
     ("videos", "movie_key", "TEXT"),
+    ("guilds", "region", "TEXT"),
 ]
 
 # Settings a server admin can change: name -> kind.
@@ -101,7 +103,7 @@ SETTINGS = {
     "youtube_channels": "json", "include_keywords": "json", "exclude_keywords": "json",
     "skip_shorts": "bool", "use_tmdb": "bool", "movies_only": "bool",
     "genres_include": "json", "genres_exclude": "json",
-    "digest_enabled": "bool", "digest_day": "int", "digest_hour": "int", "timezone": "str",
+    "digest_enabled": "bool", "digest_day": "int", "digest_hour": "int", "timezone": "str", "region": "str",
 }
 MAX_FOLLOWS_PER_USER = 25
 
@@ -146,7 +148,12 @@ class Database:
                 d[key] = json.loads(d[key])
             elif kind == "bool":
                 d[key] = bool(d[key])
+        d["region"] = d.get("region") or self.default_region
         return d
+
+    @property
+    def default_region(self) -> str:
+        return self.defaults.get("tmdb", {}).get("region", "US")
 
     def get_guild(self, guild_id: int) -> dict:
         row = self.conn.execute("SELECT * FROM guilds WHERE guild_id=?", (guild_id,)).fetchone()
@@ -161,6 +168,7 @@ class Database:
             "use_tmdb": True, "movies_only": True, "genres_include": [], "genres_exclude": [],
             "digest_enabled": False, "digest_day": 4, "digest_hour": 10,
             "timezone": self.defaults.get("default_timezone", "America/Los_Angeles"),
+            "region": self.default_region,
             "last_digest": None, "configured_at": None, "last_error": None,
         }
 
@@ -177,7 +185,7 @@ class Database:
 
         values = []
         for key, kind in SETTINGS.items():
-            v = settings[key]
+            v = settings.get(key) if key == "region" else settings[key]
             values.append(json.dumps(v) if kind == "json" else int(v) if kind == "bool" else v)
         cols = list(SETTINGS) + ["configured_at"]
         self.conn.execute(
@@ -200,6 +208,12 @@ class Database:
         rows = self.conn.execute(
             "SELECT * FROM guilds WHERE enabled=1 AND channel_id IS NOT NULL").fetchall()
         return [self._guild_row_to_dict(r) for r in rows]
+
+    def delete_guild(self, guild_id: int) -> None:
+        """Forget a server the bot was removed from: its settings, follows and post history."""
+        for table in ("guilds", "follows", "posts"):
+            self.conn.execute(f"DELETE FROM {table} WHERE guild_id=?", (guild_id,))
+        self.conn.commit()
 
     def all_guilds(self) -> list[dict]:
         return [self._guild_row_to_dict(r) for r in self.conn.execute("SELECT * FROM guilds")]
@@ -282,13 +296,20 @@ class Database:
             out.append(d)
         return out
 
-    def recent_movie_keys(self, guild_id: int, days: int) -> set[str]:
-        """Movies that got a trailer posted in this server in the last `days` days."""
+    def recent_movie_keys(self, guild_id: int, days: int) -> dict[str, bool]:
+        """Movies that got a trailer posted in this server in the last `days` days.
+
+        The value is True when a full trailer was posted, False when only a teaser was.
+        """
         rows = self.conn.execute(
             """SELECT v.movie_key, v.title FROM posts p JOIN videos v ON v.video_id=p.video_id
                WHERE p.guild_id=? AND p.ok=1 AND p.posted_at > ?""",
             (guild_id, now_iso(-timedelta(days=days)))).fetchall()
-        return {r["movie_key"] or title_movie_key(r["title"]) for r in rows}
+        out: dict[str, bool] = {}
+        for r in rows:
+            key = r["movie_key"] or title_movie_key(r["title"])
+            out[key] = out.get(key, False) or is_full_trailer(r["title"])
+        return out
 
     def record_post(self, guild_id: int, video_id: str, ok: bool) -> None:
         self.conn.execute("INSERT OR REPLACE INTO posts VALUES (?,?,?,?)",
@@ -309,6 +330,23 @@ class Database:
         self.conn.execute("DELETE FROM videos WHERE discovered_at < ?", (cutoff,))
         self.conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_iso(),))
         self.conn.commit()
+
+    def backup(self, folder: Path, keep: int = 7) -> Path | None:
+        """Write today's copy of the database into `folder`, once a day, keeping the newest `keep`."""
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"trailerbot-{datetime.now(timezone.utc):%Y-%m-%d}.db"
+        if target.exists():
+            return None
+        partial = target.with_suffix(".partial")
+        copy = sqlite3.connect(partial)
+        try:
+            self.conn.backup(copy)
+        finally:
+            copy.close()
+        partial.replace(target)
+        for old in sorted(folder.glob("trailerbot-*.db"))[:-keep]:
+            old.unlink(missing_ok=True)
+        return target
 
     # ------------------------------------------------------------------ follows
     def add_follow(self, guild_id: int, user_id: int, keyword: str) -> str:

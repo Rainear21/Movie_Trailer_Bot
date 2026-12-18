@@ -85,7 +85,8 @@ The health check endpoint is `/healthz`.
 | `/trailers dashboard` | Everyone | Link to this server's dashboard page |
 | `/trailers setchannel [channel]` | Manage Server | Quick setup without the dashboard |
 | `/trailers stop` | Manage Server | Pause posting |
-| `/trailers check` | Manage Server | Check for new trailers now |
+| `/trailers check` | Manage Server | Check for new trailers now (once every 5 minutes per server) |
+| `/trailers help` | Everyone | List what the bot can do |
 | `/trailers latest [count]` | Everyone | Recently posted trailers |
 | `/trailers upcoming` | Everyone | Movies coming out in theaters this week (needs TMDB) |
 | `/follow <name>` | Everyone | Get pinged when a trailer for a movie, franchise or studio is posted (e.g. `Dune`, `Star Wars`, `A24`) |
@@ -110,7 +111,8 @@ only post, trailers the bot can't match to a movie are skipped.
 
 Servers can turn on a weekly post listing the movies opening in theaters over the next
 7 days, with trailer links. They pick the day, time and time zone on the dashboard,
-and the server's genre filters apply. The region comes from `tmdb.region` in `config.json`.
+and the server's genre filters apply. Each server also picks its country, which decides whose
+theatrical release dates are used; new servers start with `tmdb.region` from `config.json`.
 
 ## Follows
 
@@ -119,17 +121,41 @@ studio matches is posted in that server, they're mentioned under the post. Whole
 matching is used, so `dune` matches "Dune: Part Three" but not "Dunes". Each person can
 follow up to 25 things per server.
 
+## Keyword filters
+
+The "only post" and "never post" words match from the start of a word, ignoring case. So
+`review` blocks "Review" and "Reviews" but not "Preview", and `trailer` also matches "Trailers".
+
 ## Owner page and uptime alerts
 
 Log in to the dashboard as the bot's owner and an **Owner** link appears. It shows server
 and member counts, posts, follows, the last trailer check, servers with posting problems,
-top sources, and every server the bot is in. You can also run a check from there. The
+top sources, studio feeds that failed on the last check, and every server the bot is in. You can also run a check from there. The
 app owner (or team members) in the Developer Portal has access automatically; add more
 people with `OWNER_IDS` in `.env`.
 
 `/healthz` returns HTTP 503 when the bot is disconnected from Discord or trailer checks
 have stopped working. To get an email when that happens, create a free HTTP monitor on
 [UptimeRobot](https://uptimerobot.com) (or similar) pointing at `https://<your domain>/healthz`.
+
+With `RESTART_WHEN_STUCK=1` (already set in `docker-compose.yml`), the bot exits when it has
+been unhealthy for 15 minutes, and Docker's restart policy starts it again. Leave it off when
+you run the bot by hand with `run.bat` or `run.sh`, since nothing would restart it.
+
+## Backups
+
+Once a day the bot saves a copy of its database to `/data/backups` and keeps the last 7.
+These protect against a damaged database or a bad update. They live on the same volume as
+the database, so copy that folder somewhere else now and then if you want protection against
+losing the whole server. To restore, stop the bot and copy a backup over `/data/trailerbot.db`.
+
+## Privacy and terms pages
+
+The dashboard serves `/privacy` and `/terms`, linked in its footer. Discord asks for both
+links when you verify a bot (needed past 75 servers). Read them and adjust the wording in
+`templates/privacy.html` and `templates/terms.html` to fit you. Set `CONTACT` in `.env` to show
+how people can reach you. When the bot is removed from a server, that server's settings,
+follows and post history are deleted.
 
 ## How it avoids spam
 
@@ -141,8 +167,15 @@ have stopped working. To get an email when that happens, create a free HTTP moni
 - Only one trailer per movie is posted per server within `movie_cooldown_days` (7 by default,
   in `config.json`). This covers the same trailer uploaded to several channels, and a movie
   getting a teaser, trailer and international trailer at once: the bot posts the best one
-  (a full official trailer over a teaser, newest first). Movies are matched by their TMDB id
+  (a full official trailer over a teaser, newest first). If only a teaser was posted, the full
+  trailer is still posted when it comes out. Movies are matched by their TMDB id
   when TMDB is set up, otherwise by the movie name in the video title. Set it to `0` to turn this off.
+
+## Versions and updates
+
+`requirements.txt` pins exact versions, so a rebuild can't pick up an untested release.
+GitHub runs the tests on every pull request and push to `main`, and Dependabot opens a pull
+request once a month with newer versions.
 
 ## Running the tests
 

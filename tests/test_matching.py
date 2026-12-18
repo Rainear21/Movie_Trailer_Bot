@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from bot import digest_due, format_post, genres_ok, video_matches
+from bot import digest_due, format_post, genres_ok, picked_movie_id, video_matches
 from db import follow_matches
 
 
@@ -27,6 +27,18 @@ def test_video_matches_basic_filters():
     assert not video_matches(guild(), video(url="https://www.youtube.com/shorts/x"), keys)
     assert not video_matches(guild(), video(media_type="tv"), keys)
     assert video_matches(guild(movies_only=False), video(media_type="tv"), keys)
+
+
+def test_exclude_keyword_does_not_block_longer_words():
+    g = guild(exclude_keywords=["review", "recap"])
+    assert video_matches(g, video("Dune | Exclusive Preview Trailer"), {"yt:UC1"})
+    assert not video_matches(g, video("Dune Trailer Review"), {"yt:UC1"})
+
+
+def test_typed_number_titles_are_not_movie_ids():
+    assert picked_movie_id("tmdb-id:438631") == 438631
+    for typed in ("1917", "2012", "300", "tmdb-id:", "tmdb-id:x1", "Dune"):
+        assert picked_movie_id(typed) is None
 
 
 def test_tmdb_videos_skip_keyword_requirement():
