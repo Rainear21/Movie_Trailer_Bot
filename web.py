@@ -15,6 +15,7 @@ from aiohttp import web
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from sources import GENRES, normalize_channel_ref
+from version import VERSION
 
 BASE = Path(__file__).resolve().parent
 DISCORD_API = "https://discord.com/api/v10"
@@ -72,6 +73,7 @@ def until(value) -> str:
 
 jinja.filters["ago"] = ago
 jinja.filters["until"] = until
+jinja.globals["version"] = VERSION
 
 
 def render(request: web.Request, template: str, status: int = 200, **ctx) -> web.Response:
@@ -489,7 +491,7 @@ async def health(request: web.Request):
     bot = request.app["bot"]
     healthy = bot.is_healthy()
     return web.json_response({
-        "ok": healthy, "discord_ready": bot.is_ready(), "servers": len(bot.guilds),
+        "ok": healthy, "version": VERSION, "discord_ready": bot.is_ready(), "servers": len(bot.guilds),
         "last_successful_check": bot.last_ok_check.isoformat() if bot.last_ok_check else None,
     }, status=200 if healthy else 503)
 

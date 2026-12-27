@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from version import VERSION
 from web import create_app
 
 
@@ -17,6 +18,8 @@ def test_health_endpoints(path, healthy, status):
         async with TestClient(TestServer(create_app(bot))) as client:
             resp = await client.get(path)
             assert resp.status == status
-            assert (await resp.json())["ok"] is healthy
+            body = await resp.json()
+            assert body["ok"] is healthy
+            assert body["version"] == VERSION
 
     asyncio.run(check())
