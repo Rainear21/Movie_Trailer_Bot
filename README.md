@@ -75,7 +75,7 @@ clone it and change `context:` in `docker-compose.yml` to `.`.
    to the Discord redirects.
 
 The service needs to stay running all the time, so avoid free tiers that sleep when idle.
-The health check endpoint is `/healthz`.
+The health check endpoint is `/healthz` (`/ping` works too).
 
 ## Slash commands
 

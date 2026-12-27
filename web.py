@@ -467,5 +467,6 @@ def create_app(bot) -> web.Application:
     app.router.add_get("/admin", admin)
     app.router.add_post("/admin/check", admin_check)
     app.router.add_get("/healthz", health)
+    app.router.add_get("/ping", health)
     app.router.add_static("/static", BASE / "static")
     return app
