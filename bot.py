@@ -23,9 +23,10 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 from db import Database
-from sources import (fetch_tmdb, fetch_youtube, guess_title, is_full_trailer, keyword_in,
-                     normalize_channel_ref, tmdb_classify, tmdb_movie_trailer, tmdb_releases_between,
-                     tmdb_search_movies)
+from sources import (TMDB_POSTER, fetch_tmdb, fetch_youtube, guess_title, is_full_trailer,
+                     keyword_in, normalize_channel_ref, title_movie_key, tmdb_classify, tmdb_movie_key,
+                     tmdb_movie_trailer, tmdb_release_info, tmdb_releases_between, tmdb_search_movies,
+                     tmdb_where_to_watch)
 
 BASE = Path(__file__).resolve().parent
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
@@ -34,7 +35,8 @@ log = logging.getLogger("trailerbot")
 BOT_PERMISSIONS = 1024 | 2048 | 16384  # View Channel, Send Messages, Embed Links
 BRAND_COLOR = 0xF2B544
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-MAX_FOLLOWER_PINGS = 40
+MAX_FOLLOWER_PINGS = 40        # per message; more followers get a second message
+DAILY_HOUR = 10                # local hour for release day reminders and the monthly top list
 MOVIE_ID_PREFIX = "tmdb-id:"   # what a picked /trailer suggestion sends instead of the typed text
 CHECK_COOLDOWN = 300           # seconds between /trailers check runs in one server
 CHECK_MIN_GAP = 60             # ...and between manual checks overall, whoever asks
@@ -43,7 +45,13 @@ HELP_TEXT = """**Movie trailers**
 `/trailer <movie>` - find any movie's official trailer
 `/trailers latest` - trailers recently posted here
 `/trailers upcoming` - movies out in theaters this week
+`/trailers top` - this month's most hyped trailers
+`/watch <movie>` - where to stream, rent or buy a movie
 `/follow <name>` - get pinged for a movie, franchise or studio (`/unfollow`, `/following`)
+
+**Under each trailer**
+🔔 **Follow** - get pinged for new trailers of that movie, and on the day it comes out
+🔥 **Hype** - vote for the trailer; the server's top list comes out monthly
 
 **For people with Manage Server**
 `/trailers setchannel` - post new trailers in a channel
@@ -149,8 +157,57 @@ def format_post(video: dict, ping_role_id: int | None, follower_ids: list[int] =
     lines.append(" · ".join(details))
     lines.append(video["url"])  # Discord turns this into a playable YouTube embed
     if follower_ids:
-        lines.append("🔔 " + " ".join(f"<@{uid}>" for uid in follower_ids))
+        lines.append(ping_line(follower_ids))
     return "\n".join(lines)
+
+
+def ping_line(user_ids: list[int]) -> str:
+    return "🔔 " + " ".join(f"<@{uid}>" for uid in user_ids)
+
+
+def ping_mentions(user_ids: list[int], role_id: int | None = None) -> discord.AllowedMentions:
+    return discord.AllowedMentions(
+        everyone=False, roles=[discord.Object(role_id)] if role_id else False,
+        users=[discord.Object(u) for u in user_ids] if user_ids else False)
+
+
+def format_reminder(movie: dict, follower_ids: list[int]) -> str:
+    where = {"theaters": "is in theaters today!", "home": "is out today to watch at home!"}
+    lines = [f"🎟️ **{movie['title']}** {where.get(movie['kind'], 'is out today!')}"]
+    if movie["trailer"]:
+        lines.append(movie["trailer"])
+    lines.append(ping_line(follower_ids))
+    return "\n".join(lines)
+
+
+def watch_embed(movie: dict, offers: dict, region: str) -> discord.Embed:
+    year = (movie.get("release_date") or "")[:4]
+    embed = discord.Embed(title=f"📺 {movie.get('title', 'Unknown')}" + (f" ({year})" if year else ""),
+                          url=offers["link"], color=BRAND_COLOR)
+    for key, label in (("stream", "Stream"), ("free", "Free"), ("rent", "Rent"), ("buy", "Buy")):
+        if offers[key]:
+            embed.add_field(name=label, value=", ".join(offers[key][:10])[:1024], inline=False)
+    if not embed.fields:
+        embed.description = f"Not on any streaming, rental or purchase service in {region} that we know of."
+        release = format_release(movie.get("release_date"))
+        if release and release.startswith("Releases"):
+            embed.description += f" {release}."
+    if movie.get("poster_path"):
+        embed.set_thumbnail(url=f"{TMDB_POSTER}{movie['poster_path']}")
+    embed.set_footer(text=f"Availability in {region} · Data from JustWatch via TMDB")
+    return embed
+
+
+def month_start(day: date, tz: ZoneInfo) -> datetime:
+    return datetime(day.year, day.month, 1, tzinfo=tz)
+
+
+def hype_embed(rows: list[dict], month: date) -> discord.Embed:
+    embed = discord.Embed(title=f"🔥 Most hyped trailers · {month.strftime('%B %Y')}", color=BRAND_COLOR)
+    embed.description = "\n".join(
+        f"**{i}.** [{r['title'].replace('[', '(').replace(']', ')')}]({r['url']}) · 🔥 {r['votes']}"
+        for i, r in enumerate(rows, 1)) or "No votes yet. Press 🔥 under a trailer to start."
+    return embed
 
 
 def digest_embed(movies: list[dict], start: date, end: date, region: str) -> discord.Embed:
@@ -190,6 +247,73 @@ def clean_keyword(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()[:50]
 
 
+# ---------------------------------------------------------------------- buttons under trailers
+# The video id is part of each button's id, so buttons on old posts keep working after a restart.
+TRAILER_GONE = "This trailer is too old - the bot no longer has its details."
+
+
+class FollowButton(discord.ui.DynamicItem[discord.ui.Button], template=r"trailer:follow:(?P<vid>[\w-]+)"):
+    def __init__(self, video_id: str):
+        self.video_id = video_id
+        super().__init__(discord.ui.Button(label="Follow", emoji="🔔", style=discord.ButtonStyle.secondary,
+                                           custom_id=f"trailer:follow:{video_id}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["vid"])
+
+    async def callback(self, interaction: discord.Interaction):
+        bot = interaction.client
+        video = bot.db.get_video(self.video_id)
+        if video is None:
+            await interaction.response.send_message(TRAILER_GONE, ephemeral=True)
+            return
+        title = guess_title(video["title"])
+        result = bot.db.toggle_movie_follow(interaction.guild_id, interaction.user.id,
+                                            clean_keyword(title), video["movie_key"])
+        if result == "limit":
+            msg = "You're following the maximum of 25 things here. Use /unfollow to make room."
+        elif result == "exists":
+            msg = f"You're already following **{title}**. Use /unfollow to stop."
+        elif result == "removed":
+            msg = f"Unfollowed **{title}**."
+        else:
+            msg = f"Done! You'll be pinged when a new **{title}** trailer is posted here"
+            if bot.will_remind(bot.db.get_guild(interaction.guild_id), video):
+                msg += ", and on the day it comes out"
+            msg += ". Press Follow again to stop."
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class HypeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"trailer:hype:(?P<vid>[\w-]+)"):
+    def __init__(self, video_id: str, count: int = 0):
+        self.video_id = video_id
+        super().__init__(discord.ui.Button(label=f"Hype · {count}" if count else "Hype", emoji="🔥",
+                                           style=discord.ButtonStyle.secondary,
+                                           custom_id=f"trailer:hype:{video_id}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["vid"])
+
+    async def callback(self, interaction: discord.Interaction):
+        db = interaction.client.db
+        if db.get_video(self.video_id) is None:
+            await interaction.response.send_message(TRAILER_GONE, ephemeral=True)
+            return
+        db.toggle_hype(interaction.guild_id, self.video_id, interaction.user.id)
+        # The new count on the button is the confirmation.
+        await interaction.response.edit_message(
+            view=trailer_buttons(self.video_id, db.hype_count(interaction.guild_id, self.video_id)))
+
+
+def trailer_buttons(video_id: str, hype: int = 0) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(FollowButton(video_id))
+    view.add_item(HypeButton(video_id, hype))
+    return view
+
+
 # ---------------------------------------------------------------------- the bot
 class TrailerBot(discord.Client):
     def __init__(self, config: dict):
@@ -221,6 +345,7 @@ class TrailerBot(discord.Client):
         self.last_check: dict | None = None
         self.last_ok_check: datetime | None = None
         self._releases_cache: dict[tuple, tuple[float, list]] = {}
+        self._release_info_cache: dict[tuple, tuple[float, dict | None]] = {}
 
     @property
     def tmdb_on(self) -> bool:
@@ -262,6 +387,7 @@ class TrailerBot(discord.Client):
         elif info.owner:
             self.owner_ids.add(info.owner.id)
         register_commands(self)
+        self.add_dynamic_items(FollowButton, HypeButton)
         try:
             # Here rather than in on_ready, which runs again on every reconnect.
             await self.tree.sync()  # global; can take a few minutes to appear the first time
@@ -281,6 +407,7 @@ class TrailerBot(discord.Client):
         self.poll.change_interval(minutes=self.poll_minutes)
         self.poll.start()
         self.digest_loop.start()
+        self.daily_loop.start()
         if self.restart_when_stuck:
             self.watchdog.start()
 
@@ -413,12 +540,12 @@ class TrailerBot(discord.Client):
                 if key in recent and (recent[key] or not full):
                     continue
             followers = list(self.db.followers_matching(
-                guild["guild_id"], f"{video['title']} {video['source_name']}"))[:MAX_FOLLOWER_PINGS]
-            mentions = discord.AllowedMentions(
-                everyone=False, roles=[discord.Object(role)] if role else False,
-                users=[discord.Object(u) for u in followers] if followers else False)
+                guild["guild_id"], f"{video['title']} {video['source_name']}",
+                {video["movie_key"], title_movie_key(video["title"])}))
+            first = followers[:MAX_FOLLOWER_PINGS]
             try:
-                await channel.send(format_post(video, role, followers), allowed_mentions=mentions)
+                await channel.send(format_post(video, role, first), allowed_mentions=ping_mentions(first, role),
+                                   view=trailer_buttons(video["video_id"]))
             except discord.Forbidden:
                 # Not recorded as failed: once an admin fixes the permission, it is posted.
                 self.db.set_guild_error(guild["guild_id"],
@@ -432,6 +559,7 @@ class TrailerBot(discord.Client):
                     self.db.record_post(guild["guild_id"], video["video_id"], ok=False)
                 continue  # a Discord outage (5xx) is tried again on the next check
             self.db.record_post(guild["guild_id"], video["video_id"], ok=True)
+            await self.ping_rest(channel, followers)
             if cooldown > 0:
                 recent[video["movie_key"]] = recent.get(video["movie_key"], False) or full
             posted += 1
@@ -439,6 +567,16 @@ class TrailerBot(discord.Client):
         if posted:
             self.db.set_guild_error(guild["guild_id"], None)
         return posted
+
+    async def ping_rest(self, channel, followers: list[int]) -> None:
+        """Ping the followers who didn't fit in the post itself."""
+        for i in range(MAX_FOLLOWER_PINGS, len(followers), MAX_FOLLOWER_PINGS):
+            batch = followers[i:i + MAX_FOLLOWER_PINGS]
+            try:
+                await channel.send(ping_line(batch), allowed_mentions=ping_mentions(batch))
+            except discord.HTTPException as exc:
+                log.warning("Couldn't ping the remaining followers: %s", exc)
+                return
 
     # ------------------------------------------------------------------ weekly releases
     async def releases(self, start: date, end: date, region: str | None = None) -> list[dict]:
@@ -515,6 +653,116 @@ class TrailerBot(discord.Client):
     @digest_loop.before_loop
     async def before_digest(self):
         await self.wait_until_ready()
+
+    # ------------------------------------------------------------------ release reminders, monthly top list
+    @tasks.loop(minutes=10)
+    async def daily_loop(self):
+        try:
+            for guild in self.db.active_guilds():
+                if self.get_guild(guild["guild_id"]) is None:
+                    continue
+                local = datetime.now(guild_tz(guild))
+                for job in (self.remind_for, self.hype_list_for):
+                    try:  # one bad server shouldn't stop the rest
+                        await job(guild, local)
+                    except Exception:
+                        log.exception("%s for guild %s failed", job.__name__, guild["guild_id"])
+        except Exception:  # an exception escaping a tasks.loop stops it for good
+            log.exception("Daily loop failed")
+
+    @daily_loop.before_loop
+    async def before_daily(self):
+        await self.wait_until_ready()
+
+    def will_remind(self, guild: dict, video: dict) -> bool:
+        """Can a follower of this trailer's movie expect a release day reminder?"""
+        released = (video.get("release_date") or "9999") < date.today().isoformat()
+        return bool(self.tmdb_key and guild["release_reminders"] and not released
+                    and video["movie_key"].startswith("tmdb:movie:"))
+
+    async def release_info(self, movie_id: int, region: str) -> dict | None:
+        now = time.monotonic()
+        self._release_info_cache = {k: v for k, v in self._release_info_cache.items() if now - v[0] < 6 * 3600}
+        if (movie_id, region) not in self._release_info_cache:
+            info = await tmdb_release_info(self.session, self.tmdb_key, movie_id, region)
+            self._release_info_cache[movie_id, region] = (now, info)
+        return self._release_info_cache[movie_id, region][1]
+
+    async def remind_for(self, guild: dict, local: datetime) -> None:
+        """Ping followers of the movies that come out today in this server's country."""
+        gid, today = guild["guild_id"], local.date()
+        if (not self.tmdb_key or not guild["release_reminders"] or local.hour < DAILY_HOUR
+                or guild["last_reminder"] == today.isoformat()):
+            return
+        channel = self.get_channel(guild["channel_id"])
+        if channel is None:
+            return
+        if self.db.has_follows(gid) and not await self.send_reminders(guild, channel, today):
+            return  # TMDB or Discord trouble: tried again on the next loop
+        self.db.set_last_reminder(gid, today.isoformat())
+
+    async def send_reminders(self, guild: dict, channel, today: date) -> bool:
+        """Returns False if something should be tried again."""
+        gid, region = guild["guild_id"], guild["region"]
+        # Movies followed with the button are looked up one by one. Typed follows ("dune", "a24")
+        # are matched against everything that opens today, by title and studio.
+        todo = {int(k.rsplit(":", 1)[1]): ("", {k}) for k in self.db.followed_movie_keys(gid)
+                if k.startswith("tmdb:movie:")}
+        for m in await self.releases(today, today, region):
+            if genres_ok(guild, m["genres"]):
+                todo[m["id"]] = (" ".join([m["title"], *m["studios"]]),
+                                 {tmdb_movie_key("movie", m["id"]), title_movie_key(m["title"])})
+        complete = True
+        for movie_id, (text, keys) in todo.items():
+            followers = list(self.db.followers_matching(gid, text, keys))
+            if not followers or self.db.reminder_sent(gid, movie_id):
+                continue
+            try:
+                movie = await self.release_info(movie_id, region)
+            except Exception as exc:
+                log.warning("Release date lookup for movie %s failed: %s", movie_id, exc)
+                complete = False
+                continue
+            if movie is None or movie["date"] != today:
+                continue
+            first = followers[:MAX_FOLLOWER_PINGS]
+            try:
+                await channel.send(format_reminder(movie, first), allowed_mentions=ping_mentions(first))
+            except discord.Forbidden:
+                self.db.set_guild_error(gid, f"Missing permission to post in #{channel.name}.")
+                return False
+            except discord.HTTPException as exc:
+                log.warning("Release reminder for guild %s failed: %s", gid, exc)
+                complete = complete and exc.status < 500
+                continue
+            self.db.record_reminder(gid, movie_id)
+            # A button follow has done its job once the movie is out; typed follows stay.
+            self.db.delete_movie_follows(gid, keys)
+            await self.ping_rest(channel, followers)
+            await asyncio.sleep(1)
+        return complete
+
+    async def hype_list_for(self, guild: dict, local: datetime) -> None:
+        """Post last month's most hyped trailers in the first days of a month."""
+        month = local.strftime("%Y-%m")
+        if (not guild["hype_monthly"] or guild["last_hype_month"] == month or local.day > 3
+                or local.hour < DAILY_HOUR):
+            return
+        channel = self.get_channel(guild["channel_id"])
+        if channel is None:
+            return
+        tz = guild_tz(guild)
+        end = month_start(local.date(), tz)
+        start = month_start(local.date().replace(day=1) - timedelta(days=1), tz)
+        rows = self.db.top_hyped(guild["guild_id"], start, end)
+        if rows:
+            try:
+                await channel.send(embed=hype_embed(rows, start.date()))
+            except discord.HTTPException as exc:
+                log.warning("Monthly top list for guild %s failed: %s", guild["guild_id"], exc)
+                if exc.status == 403 or exc.status >= 500:
+                    return  # tried again on the next loop
+        self.db.set_last_hype_month(guild["guild_id"], month)
 
 
 # ---------------------------------------------------------------------- slash commands
@@ -598,6 +846,13 @@ def register_commands(bot: TrailerBot):
             return
         await interaction.followup.send(embed=embed)
 
+    @group.command(name="top", description="This month's most hyped trailers in this server")
+    @app_commands.checks.cooldown(1, 10)
+    async def top(interaction: discord.Interaction):
+        now = datetime.now(guild_tz(bot.db.get_guild(interaction.guild_id)))
+        rows = bot.db.top_hyped(interaction.guild_id, month_start(now.date(), now.tzinfo), now + timedelta(minutes=1))
+        await interaction.response.send_message(embed=hype_embed(rows, now.date()))
+
     # ------------------------------------------------------------------ /trailer search
     async def movie_autocomplete(interaction: discord.Interaction, current: str):
         if not bot.tmdb_key or len(current.strip()) < 2:
@@ -613,6 +868,36 @@ def register_commands(bot: TrailerBot):
             choices.append(app_commands.Choice(name=name[:100], value=f"{MOVIE_ID_PREFIX}{m['id']}"))
         return choices
 
+    async def find_movie_id(movie: str) -> int | None:
+        movie_id = picked_movie_id(movie)
+        if movie_id is None:  # typed a title without picking a suggestion
+            results = await tmdb_search_movies(bot.session, bot.tmdb_key, movie, limit=1)
+            movie_id = results[0]["id"] if results else None
+        return movie_id
+
+    @bot.tree.command(name="watch", description="See where a movie is streaming, or can be rented or bought")
+    @app_commands.describe(movie="Start typing a movie title")
+    @app_commands.autocomplete(movie=movie_autocomplete)
+    @app_commands.checks.cooldown(1, 5)
+    async def watch(interaction: discord.Interaction, movie: str):
+        if not bot.tmdb_key:
+            await interaction.response.send_message(
+                "Movie search isn't set up on this bot yet (it needs a TMDB API key).", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        region = bot.db.get_guild(interaction.guild_id)["region"] if interaction.guild_id else bot.region
+        try:
+            movie_id = await find_movie_id(movie)
+            if movie_id is None:
+                await interaction.followup.send(f"Couldn't find a movie called **{movie[:100]}**.")
+                return
+            details, offers = await tmdb_where_to_watch(bot.session, bot.tmdb_key, movie_id, region)
+        except Exception as exc:
+            log.warning("/watch lookup failed: %s", exc)
+            await interaction.followup.send("Movie search is having trouble right now. Try again in a minute.")
+            return
+        await interaction.followup.send(embed=watch_embed(details, offers, region))
+
     @bot.tree.command(name="trailer", description="Find the official trailer for a movie")
     @app_commands.describe(movie="Start typing a movie title")
     @app_commands.autocomplete(movie=movie_autocomplete)
@@ -624,10 +909,7 @@ def register_commands(bot: TrailerBot):
             return
         await interaction.response.defer(thinking=True)
         try:
-            movie_id = picked_movie_id(movie)
-            if movie_id is None:  # typed a title without picking a suggestion
-                results = await tmdb_search_movies(bot.session, bot.tmdb_key, movie, limit=1)
-                movie_id = results[0]["id"] if results else None
+            movie_id = await find_movie_id(movie)
             if movie_id is None:
                 await interaction.followup.send(f"Couldn't find a movie called **{movie[:100]}**.")
                 return
@@ -693,7 +975,7 @@ def register_commands(bot: TrailerBot):
         if not follows:
             msg = "You're not following anything yet. Try `/follow Dune`."
         else:
-            msg = "You'll be pinged for trailers matching:\n" + "\n".join(f"• {f}" for f in follows)
+            msg = "You'll be pinged for:\n" + "\n".join(f"• {f}" for f in follows)
         await interaction.response.send_message(msg, ephemeral=True)
 
     @bot.tree.error

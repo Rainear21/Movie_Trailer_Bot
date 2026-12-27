@@ -142,3 +142,13 @@ async def test_test_post_goes_to_the_saved_channel(client, bot):
 async def test_logout_ends_the_session(client, bot):
     await client.get("/logout", headers=LOGIN, allow_redirects=False)
     assert bot.db.get_session("sid1") is None
+
+
+async def test_reminder_setting_survives_a_save_without_tmdb(client, bot):
+    form = {"csrf": "token", "channel_id": "10"}
+    await client.post("/dashboard/1", headers=LOGIN, allow_redirects=False, data=form)
+    saved = bot.db.get_guild(1)
+    assert saved["release_reminders"] and not saved["hype_monthly"]
+    bot.tmdb_key = "key"
+    await client.post("/dashboard/1", headers=LOGIN, allow_redirects=False, data=form)
+    assert not bot.db.get_guild(1)["release_reminders"]
