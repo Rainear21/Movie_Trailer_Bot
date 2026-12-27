@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS guilds (
     timezone         TEXT NOT NULL DEFAULT 'America/Los_Angeles',
     last_digest      TEXT,
     region           TEXT,
+    release_reminders INTEGER NOT NULL DEFAULT 1,
+    hype_monthly     INTEGER NOT NULL DEFAULT 1,
+    last_reminder    TEXT,
+    last_hype_month  TEXT,
     configured_at    TEXT,
     last_error       TEXT
 );
@@ -60,7 +64,21 @@ CREATE TABLE IF NOT EXISTS follows (
     user_id    INTEGER NOT NULL,
     keyword    TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    movie_key  TEXT,
     PRIMARY KEY (guild_id, user_id, keyword)
+);
+CREATE TABLE IF NOT EXISTS hypes (
+    guild_id   INTEGER NOT NULL,
+    video_id   TEXT NOT NULL,
+    user_id    INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, video_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS reminders (
+    guild_id INTEGER NOT NULL,
+    movie_id INTEGER NOT NULL,
+    sent_at  TEXT NOT NULL,
+    PRIMARY KEY (guild_id, movie_id)
 );
 CREATE TABLE IF NOT EXISTS sources (
     source_key     TEXT PRIMARY KEY,
@@ -95,6 +113,11 @@ MIGRATIONS = [
     ("videos", "genres", "TEXT"),
     ("videos", "movie_key", "TEXT"),
     ("guilds", "region", "TEXT"),
+    ("guilds", "release_reminders", "INTEGER NOT NULL DEFAULT 1"),
+    ("guilds", "hype_monthly", "INTEGER NOT NULL DEFAULT 1"),
+    ("guilds", "last_reminder", "TEXT"),
+    ("guilds", "last_hype_month", "TEXT"),
+    ("follows", "movie_key", "TEXT"),
 ]
 
 # Settings a server admin can change: name -> kind.
@@ -104,6 +127,7 @@ SETTINGS = {
     "skip_shorts": "bool", "use_tmdb": "bool", "movies_only": "bool",
     "genres_include": "json", "genres_exclude": "json",
     "digest_enabled": "bool", "digest_day": "int", "digest_hour": "int", "timezone": "str", "region": "str",
+    "release_reminders": "bool", "hype_monthly": "bool",
 }
 MAX_FOLLOWS_PER_USER = 25
 
@@ -168,8 +192,8 @@ class Database:
             "use_tmdb": True, "movies_only": True, "genres_include": [], "genres_exclude": [],
             "digest_enabled": False, "digest_day": 4, "digest_hour": 10,
             "timezone": self.defaults.get("default_timezone", "America/Los_Angeles"),
-            "region": self.default_region,
-            "last_digest": None, "configured_at": None, "last_error": None,
+            "region": self.default_region, "release_reminders": True, "hype_monthly": True,
+            "last_reminder": None, "last_hype_month": None, "last_digest": None, "configured_at": None, "last_error": None,
         }
 
     def save_guild(self, settings: dict) -> None:
@@ -204,14 +228,22 @@ class Database:
         self.conn.execute("UPDATE guilds SET last_digest=? WHERE guild_id=?", (local_date, guild_id))
         self.conn.commit()
 
+    def set_last_reminder(self, guild_id: int, local_date: str) -> None:
+        self.conn.execute("UPDATE guilds SET last_reminder=? WHERE guild_id=?", (local_date, guild_id))
+        self.conn.commit()
+
+    def set_last_hype_month(self, guild_id: int, month: str) -> None:
+        self.conn.execute("UPDATE guilds SET last_hype_month=? WHERE guild_id=?", (month, guild_id))
+        self.conn.commit()
+
     def active_guilds(self) -> list[dict]:
         rows = self.conn.execute(
             "SELECT * FROM guilds WHERE enabled=1 AND channel_id IS NOT NULL").fetchall()
         return [self._guild_row_to_dict(r) for r in rows]
 
     def delete_guild(self, guild_id: int) -> None:
-        """Forget a server the bot was removed from: its settings, follows and post history."""
-        for table in ("guilds", "follows", "posts"):
+        """Forget a server the bot was removed from: its settings, follows, votes and post history."""
+        for table in ("guilds", "follows", "posts", "hypes", "reminders"):
             self.conn.execute(f"DELETE FROM {table} WHERE guild_id=?", (guild_id,))
         self.conn.commit()
 
@@ -311,6 +343,10 @@ class Database:
             out[key] = out.get(key, False) or is_full_trailer(r["title"])
         return out
 
+    def get_video(self, video_id: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM videos WHERE video_id=?", (video_id,)).fetchone()
+        return {**dict(row), "movie_key": row["movie_key"] or title_movie_key(row["title"])} if row else None
+
     def record_post(self, guild_id: int, video_id: str, ok: bool) -> None:
         self.conn.execute("INSERT OR REPLACE INTO posts VALUES (?,?,?,?)",
                           (guild_id, video_id, now_iso(), int(ok)))
@@ -328,6 +364,7 @@ class Database:
         cutoff = now_iso(-timedelta(days=days))
         self.conn.execute("DELETE FROM posts WHERE posted_at < ?", (cutoff,))
         self.conn.execute("DELETE FROM videos WHERE discovered_at < ?", (cutoff,))
+        self.conn.execute("DELETE FROM hypes WHERE created_at < ?", (cutoff,))
         self.conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_iso(),))
         self.conn.commit()
 
@@ -349,15 +386,16 @@ class Database:
         return target
 
     # ------------------------------------------------------------------ follows
-    def add_follow(self, guild_id: int, user_id: int, keyword: str) -> str:
-        """Returns 'added', 'exists' or 'limit'."""
+    def add_follow(self, guild_id: int, user_id: int, keyword: str, movie_key: str | None = None) -> str:
+        """Returns 'added', 'exists' or 'limit'. With a movie_key only that movie matches, not the words."""
         if self.conn.execute("SELECT 1 FROM follows WHERE guild_id=? AND user_id=? AND keyword=?",
                              (guild_id, user_id, keyword)).fetchone():
             return "exists"
         if self._count("SELECT COUNT(*) FROM follows WHERE guild_id=? AND user_id=?",
                        guild_id, user_id) >= MAX_FOLLOWS_PER_USER:
             return "limit"
-        self.conn.execute("INSERT INTO follows VALUES (?,?,?,?)", (guild_id, user_id, keyword, now_iso()))
+        self.conn.execute("INSERT INTO follows VALUES (?,?,?,?,?)",
+                          (guild_id, user_id, keyword, now_iso(), movie_key))
         self.conn.commit()
         return "added"
 
@@ -367,16 +405,36 @@ class Database:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def toggle_movie_follow(self, guild_id: int, user_id: int, title: str, movie_key: str) -> str:
+        """The Follow button. Returns 'removed' or what add_follow returns."""
+        cur = self.conn.execute("DELETE FROM follows WHERE guild_id=? AND user_id=? AND movie_key=?",
+                                (guild_id, user_id, movie_key))
+        self.conn.commit()
+        return "removed" if cur.rowcount else self.add_follow(guild_id, user_id, title, movie_key)
+
+    def followed_movie_keys(self, guild_id: int) -> set[str]:
+        return {r[0] for r in self.conn.execute(
+            "SELECT DISTINCT movie_key FROM follows WHERE guild_id=? AND movie_key IS NOT NULL", (guild_id,))}
+
+    def has_follows(self, guild_id: int) -> bool:
+        return self.conn.execute("SELECT 1 FROM follows WHERE guild_id=? LIMIT 1", (guild_id,)).fetchone() is not None
+
+    def delete_movie_follows(self, guild_id: int, movie_keys: set[str]) -> None:
+        self.conn.executemany("DELETE FROM follows WHERE guild_id=? AND movie_key=?",
+                              [(guild_id, k) for k in movie_keys])
+        self.conn.commit()
+
     def user_follows(self, guild_id: int, user_id: int) -> list[str]:
         return [r[0] for r in self.conn.execute(
             "SELECT keyword FROM follows WHERE guild_id=? AND user_id=? ORDER BY keyword",
             (guild_id, user_id))]
 
-    def followers_matching(self, guild_id: int, text: str) -> dict[int, list[str]]:
-        """user_id -> the keywords of theirs that match this text."""
+    def followers_matching(self, guild_id: int, text: str, movie_keys: set[str] = frozenset()) -> dict[int, list[str]]:
+        """user_id -> the follows of theirs that match this text, or this movie for button follows."""
         out: dict[int, list[str]] = {}
-        for r in self.conn.execute("SELECT user_id, keyword FROM follows WHERE guild_id=?", (guild_id,)):
-            if follow_matches(r["keyword"], text):
+        for r in self.conn.execute("SELECT user_id, keyword, movie_key FROM follows WHERE guild_id=?"
+                                   " ORDER BY created_at", (guild_id,)):
+            if r["movie_key"] in movie_keys if r["movie_key"] else follow_matches(r["keyword"], text):
                 out.setdefault(r["user_id"], []).append(r["keyword"])
         return out
 
@@ -386,6 +444,38 @@ class Database:
             """SELECT keyword, COUNT(*) n FROM follows WHERE guild_id=?
                GROUP BY keyword ORDER BY n DESC, keyword LIMIT ?""", (guild_id, top)).fetchall()
         return {"people": people, "top": [dict(r) for r in rows]}
+
+    # ------------------------------------------------------------------ release reminders
+    def reminder_sent(self, guild_id: int, movie_id: int) -> bool:
+        return self.conn.execute("SELECT 1 FROM reminders WHERE guild_id=? AND movie_id=?",
+                                 (guild_id, movie_id)).fetchone() is not None
+
+    def record_reminder(self, guild_id: int, movie_id: int) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO reminders VALUES (?,?,?)", (guild_id, movie_id, now_iso()))
+        self.conn.commit()
+
+    # ------------------------------------------------------------------ hype votes
+    def toggle_hype(self, guild_id: int, video_id: str, user_id: int) -> bool:
+        """Add this person's vote, or take it back. Returns True when they are now hyped."""
+        cur = self.conn.execute("DELETE FROM hypes WHERE guild_id=? AND video_id=? AND user_id=?",
+                                (guild_id, video_id, user_id))
+        if not cur.rowcount:
+            self.conn.execute("INSERT INTO hypes VALUES (?,?,?,?)", (guild_id, video_id, user_id, now_iso()))
+        self.conn.commit()
+        return not cur.rowcount
+
+    def hype_count(self, guild_id: int, video_id: str) -> int:
+        return self._count("SELECT COUNT(*) FROM hypes WHERE guild_id=? AND video_id=?", guild_id, video_id)
+
+    def top_hyped(self, guild_id: int, start: datetime, end: datetime, limit: int = 5) -> list[dict]:
+        """The trailers with the most votes cast between start and end (time zone aware)."""
+        bounds = [d.astimezone(timezone.utc).isoformat(timespec="seconds") for d in (start, end)]
+        rows = self.conn.execute(
+            """SELECT v.title, v.url, COUNT(*) votes FROM hypes h JOIN videos v ON v.video_id=h.video_id
+               WHERE h.guild_id=? AND h.created_at >= ? AND h.created_at < ?
+               GROUP BY h.video_id ORDER BY votes DESC, MAX(h.created_at) LIMIT ?""",
+            (guild_id, *bounds, limit)).fetchall()
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------ owner stats
     def stats(self) -> dict:

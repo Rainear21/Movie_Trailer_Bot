@@ -273,12 +273,18 @@ async def fetch_tmdb(session, api_key: str, cfg: dict) -> list[Trailer]:
     return [t for batch in batches for t in batch]
 
 
+class TmdbError(RuntimeError):
+    def __init__(self, path: str, status: int):
+        super().__init__(f"TMDB {path} returned HTTP {status}")
+        self.status = status
+
+
 async def tmdb_get(session, api_key: str, path: str, **params) -> dict:
     headers, base_params = _tmdb_auth(api_key)
     async with session.get(f"{TMDB_API}{path}", headers=headers,
                            params={**base_params, **params}) as resp:
         if resp.status != 200:
-            raise RuntimeError(f"TMDB {path} returned HTTP {resp.status}")
+            raise TmdbError(path, resp.status)
         return await resp.json()
 
 
@@ -443,9 +449,77 @@ async def tmdb_releases_between(session, api_key: str, region: str, start: date,
         return {
             "id": m["id"], "title": m.get("title", "Unknown"), "date": opens,
             "genres": list(m.get("genre_ids", [])), "popularity": m.get("popularity", 0),
+            "studios": [c["name"] for c in details.get("production_companies", []) if c.get("name")],
             "poster": f"{TMDB_POSTER}{m['poster_path']}" if m.get("poster_path") else None,
             "trailer": f"https://www.youtube.com/watch?v={video['key']}" if video else None,
         }
 
     movies = [m for m in await asyncio.gather(*(enrich(m) for m in data.get("results", [])[:limit])) if m]
     return sorted(movies, key=lambda m: (m["date"], -m["popularity"]))
+
+
+# --------------------------------------------------------------------------- release day
+
+def release_day(movie: dict, region: str) -> tuple[date, str] | None:
+    """When a movie comes out in `region`, and how: 'theaters', 'home' or 'unknown'.
+
+    A wide theatrical release wins over a limited one, and theaters over digital or TV.
+    """
+    dates: dict[int, date] = {}
+    listed = False
+    for country in movie.get("release_dates", {}).get("results", []):
+        if country.get("iso_3166_1") != region:
+            continue
+        for rd in country.get("release_dates", []):
+            listed = True
+            try:
+                d = date.fromisoformat((rd.get("release_date") or "")[:10])
+            except ValueError:
+                continue
+            kind = rd.get("type")
+            if kind not in dates or d < dates[kind]:
+                dates[kind] = d
+    for kind in (3, 2):
+        if kind in dates:
+            return dates[kind], "theaters"
+    home = [dates[kind] for kind in (4, 6) if kind in dates]
+    if home:
+        return min(home), "home"
+    if listed:
+        return None  # only a premiere or a disc release is known there
+    try:
+        return date.fromisoformat(movie.get("release_date") or ""), "unknown"
+    except ValueError:
+        return None
+
+
+async def tmdb_release_info(session, api_key: str, movie_id: int, region: str) -> dict | None:
+    """Title, release day in `region` and trailer of one movie; None if TMDB no longer has it."""
+    try:
+        movie = await tmdb_get(session, api_key, f"/movie/{movie_id}", language="en-US",
+                               append_to_response="videos,release_dates", include_video_language="en,null")
+    except TmdbError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    opens = release_day(movie, region)
+    video = pick_best_trailer(movie.get("videos", {}).get("results", []))
+    return {"id": movie_id, "title": movie.get("title", "Unknown"),
+            "date": opens[0] if opens else None, "kind": opens[1] if opens else None,
+            "trailer": f"https://www.youtube.com/watch?v={video['key']}" if video else None}
+
+
+# --------------------------------------------------------------------------- where to watch
+
+async def tmdb_where_to_watch(session, api_key: str, movie_id: int, region: str) -> tuple[dict, dict]:
+    """Return (movie details, {'stream' | 'free' | 'rent' | 'buy': [service names], 'link': url})."""
+    movie = await tmdb_get(session, api_key, f"/movie/{movie_id}", language="en-US",
+                           append_to_response="watch/providers")
+    found = movie.get("watch/providers", {}).get("results", {}).get(region, {})
+
+    def names(*kinds: str) -> list[str]:
+        offers = sorted((o for k in kinds for o in found.get(k, [])), key=lambda o: o.get("display_priority", 999))
+        return list(dict.fromkeys(o["provider_name"] for o in offers if o.get("provider_name")))
+
+    return movie, {"stream": names("flatrate"), "free": names("free", "ads"), "rent": names("rent"),
+                   "buy": names("buy"), "link": found.get("link")}

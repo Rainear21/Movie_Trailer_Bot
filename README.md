@@ -89,6 +89,8 @@ The health check endpoint is `/healthz` (`/ping` works too).
 | `/trailers help` | Everyone | List what the bot can do |
 | `/trailers latest [count]` | Everyone | Recently posted trailers |
 | `/trailers upcoming` | Everyone | Movies coming out in theaters this week (needs TMDB) |
+| `/trailers top` | Everyone | This month's most hyped trailers in this server |
+| `/watch <movie>` | Everyone | Where to stream, rent or buy a movie in the server's country (needs TMDB) |
 | `/follow <name>` | Everyone | Get pinged when a trailer for a movie, franchise or studio is posted (e.g. `Dune`, `Star Wars`, `A24`) |
 | `/unfollow <name>` | Everyone | Stop following something |
 | `/following` | Everyone | See what you follow |
@@ -120,6 +122,29 @@ Members type `/follow Dune` (or a franchise or studio name). When a trailer whos
 studio matches is posted in that server, they're mentioned under the post. Whole-word
 matching is used, so `dune` matches "Dune: Part Three" but not "Dunes". Each person can
 follow up to 25 things per server.
+
+The **🔔 Follow** button under each trailer follows that one movie; pressing it again unfollows.
+It matches by TMDB id, so differently written titles still count. It shows up in `/following` and
+counts towards the 25.
+
+## Release day reminders
+
+On the day a followed movie comes out in the server's country, its followers are pinged in the
+trailer channel at 10 AM server time (needs TMDB). This covers movies followed with the button and
+typed follows that match the movie's title or studio. The wide theatrical date is used when there
+is one, then limited, then digital. A button follow is removed after its reminder; typed follows
+stay. Admins can turn reminders off on the dashboard.
+
+## Hype votes
+
+Members press **🔥 Hype** under a trailer to vote, and again to take the vote back. The button shows
+the count. `/trailers top` shows this month's top 5, and last month's top 5 is posted at the start
+of each month unless an admin turns that off. Votes are kept for 120 days.
+
+## Where to watch
+
+`/watch <movie>` lists the services that stream, rent or sell a movie in the server's country. The
+data comes from JustWatch through TMDB, which requires the credit shown under each answer.
 
 ## Keyword filters
 
@@ -155,7 +180,7 @@ The dashboard serves `/privacy` and `/terms`, linked in its footer. Discord asks
 links when you verify a bot (needed past 75 servers). Read them and adjust the wording in
 `templates/privacy.html` and `templates/terms.html` to fit you. Set `CONTACT` in `.env` to show
 how people can reach you. When the bot is removed from a server, that server's settings,
-follows and post history are deleted.
+follows, votes and post history are deleted.
 
 ## How it avoids spam
 

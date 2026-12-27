@@ -161,6 +161,20 @@
       <small class="muted">Posted in the trailer channel above, covering the next 7 days. Your genre filters apply.</small>
     </section>
 
+    <section class="card">
+      <h2>Follows and hype</h2>
+      <label class="switch {{ '' if digest_available else 'disabled' }}">
+        <input type="checkbox" name="release_reminders" {{ "checked" if settings.release_reminders and digest_available }} {{ "" if digest_available else "disabled" }}>
+        <span>Ping followers on the day a movie comes out
+          {% if not digest_available %}<em class="muted">(needs TMDB, which isn't set up on this bot)</em>{% endif %}</span>
+      </label>
+      <label class="switch">
+        <input type="checkbox" name="hype_monthly" {{ "checked" if settings.hype_monthly }}>
+        <span>Post the most hyped trailers at the start of each month</span>
+      </label>
+      <small class="muted">Both go to the trailer channel at 10 AM, using the country and time zone above. Months without 🔥 votes are skipped.</small>
+    </section>
+
     <div class="save-bar"><button class="btn" type="submit">Save changes</button></div>
   </form>
 
@@ -188,7 +202,7 @@
           {% for f in follows.top %}<li>{{ f.keyword }}{% if f.n > 1 %} · {{ f.n }}{% endif %}</li>{% endfor %}
         </ul>
       {% else %}
-        <p class="muted small">Members can type <code>/follow Dune</code> (or a franchise or studio) to get pinged when a matching trailer is posted here.</p>
+        <p class="muted small">Members can press 🔔 Follow under a trailer, or type <code>/follow Dune</code> (or a franchise or studio), to get pinged when a matching trailer is posted here.</p>
       {% endif %}
     </section>
 

@@ -357,6 +357,10 @@ async def guild_save(request: web.Request):
         digest_day=parse_int(form.get("digest_day"), 0, 6, settings["digest_day"]),
         digest_hour=parse_int(form.get("digest_hour"), 0, 23, settings["digest_hour"]),
         timezone=valid_timezone(form.get("timezone"), settings["timezone"]),
+        # Without TMDB this box is greyed out and not submitted, so the setting is kept.
+        release_reminders=(form.get("release_reminders") == "on" if bot.tmdb_key
+                           else settings["release_reminders"]),
+        hype_monthly=form.get("hype_monthly") == "on",
         region=form.get("region") if form.get("region") in dict(REGIONS) else settings["region"],
     )
     bot.db.save_guild(settings)
