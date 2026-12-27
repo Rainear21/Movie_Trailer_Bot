@@ -509,5 +509,6 @@ def create_app(bot) -> web.Application:
     app.router.add_get("/privacy", privacy)
     app.router.add_get("/terms", terms)
     app.router.add_get("/healthz", health)
+    app.router.add_get("/ping", health)
     app.router.add_static("/static", BASE / "static")
     return app
