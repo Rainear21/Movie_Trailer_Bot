@@ -87,6 +87,7 @@ async def test_guild_page_loads_for_a_manager(client):
     resp = await client.get("/dashboard/1", headers=LOGIN)
     text = await resp.text()
     assert resp.status == 200 and "Film Club" in text and "United Kingdom" in text
+    assert f"Version {web.VERSION}" in text
 
 
 async def test_other_servers_are_forbidden(client, bot):

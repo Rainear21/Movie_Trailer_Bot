@@ -27,6 +27,7 @@ from sources import (TMDB_POSTER, fetch_tmdb, fetch_youtube, guess_title, is_ful
                      keyword_in, normalize_channel_ref, title_movie_key, tmdb_classify, tmdb_movie_key,
                      tmdb_movie_trailer, tmdb_release_info, tmdb_releases_between, tmdb_search_movies,
                      tmdb_where_to_watch)
+from version import VERSION
 
 BASE = Path(__file__).resolve().parent
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
@@ -57,7 +58,9 @@ HELP_TEXT = """**Movie trailers**
 `/trailers setchannel` - post new trailers in a channel
 `/trailers stop` - pause posts
 `/trailers check` - look for new trailers now
-`/trailers dashboard` - studios, filters, genres, role pings and the weekly list"""
+`/trailers dashboard` - studios, filters, genres, role pings and the weekly list
+
+-# Version """ + VERSION
 
 
 def load_config() -> dict:

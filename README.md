@@ -86,7 +86,7 @@ The health check endpoint is `/healthz` (`/ping` works too).
 | `/trailers setchannel [channel]` | Manage Server | Quick setup without the dashboard |
 | `/trailers stop` | Manage Server | Pause posting |
 | `/trailers check` | Manage Server | Check for new trailers now (once every 5 minutes per server) |
-| `/trailers help` | Everyone | List what the bot can do |
+| `/trailers help` | Everyone | List what the bot can do, and its version |
 | `/trailers latest [count]` | Everyone | Recently posted trailers |
 | `/trailers upcoming` | Everyone | Movies coming out in theaters this week (needs TMDB) |
 | `/trailers top` | Everyone | This month's most hyped trailers in this server |
@@ -197,6 +197,10 @@ follows, votes and post history are deleted.
   when TMDB is set up, otherwise by the movie name in the video title. Set it to `0` to turn this off.
 
 ## Versions and updates
+
+The bot's version is in `version.py`. It is shown on `/ping`, at the bottom of every dashboard
+page and in `/trailers help`, so after an update you can check that the new version is running.
+Raise it with every change: the last number for fixes, the middle one for new features.
 
 `requirements.txt` pins exact versions, so a rebuild can't pick up an untested release.
 GitHub runs the tests on every pull request and push to `main`, and Dependabot opens a pull

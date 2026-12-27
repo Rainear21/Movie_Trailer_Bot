@@ -260,6 +260,7 @@ async def test_commands_register(bot):
     assert {"watch", "trailer", "follow"} <= {c.name for c in bot.tree.get_commands()}
     assert "top" in {c.name for c in bot.tree.get_command("trailers").commands}
     assert len(botmod.HELP_TEXT) < 2000
+    assert botmod.HELP_TEXT.endswith(f"Version {botmod.VERSION}")
 
 
 # ------------------------------------------------------------------ database
