@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Terms · {{ bot_name }}{% endblock %}
+{% block content %}
+<div class="card prose">
+  <h1 class="page-title">Terms of service</h1>
+  <p>By adding {{ bot_name }} to a server or using its commands or dashboard, you agree to these terms.</p>
+  <ul>
+    <li>Use the bot in line with Discord's Terms of Service and Community Guidelines.</li>
+    <li>Don't try to break, overload or misuse the bot or its dashboard.</li>
+    <li>The bot is provided as is, with no guarantee that it is always available or that every trailer is
+      posted. Trailers and release dates come from YouTube and TMDB and can be wrong or late.</li>
+    <li>Trailers belong to their owners. The bot only links to videos on YouTube.</li>
+    <li>Access can be removed from servers or people who abuse the bot.</li>
+    <li>These terms can change. Continuing to use the bot means you accept the current version.</li>
+  </ul>
+  <p>See the <a href="/privacy">privacy policy</a> for what data is stored.</p>
+  {% if contact %}<h2>Contact</h2><p>{{ contact }}</p>{% endif %}
+</div>
+{% endblock %}

@@ -162,3 +162,80 @@ async def test_classified_youtube_trailer_matches_tmdb_one(bot, monkeypatch):
     bot.db.set_classification("v1", "movie", [], "tmdb:movie:5")
     capture_posts(bot, monkeypatch)
     assert await bot.deliver(guild, {}) == 1
+
+
+async def test_full_trailer_still_posts_after_a_teaser(bot, monkeypatch):
+    guild = add_trailers(bot, [("v1", "Dune: Part Three | Official Teaser Trailer", YT_A, None)])
+    sent = capture_posts(bot, monkeypatch)
+    assert await bot.deliver(guild, {}) == 1
+    later = [Trailer("v2", "Dune: Part Three | Teaser Trailer 2", "https://y/v2", YT_A, "Studio", datetime.now(timezone.utc)),
+             Trailer("v3", "Dune: Part Three | Official Trailer", "https://y/v3", YT_A, "Studio",
+                     datetime.now(timezone.utc))]
+    bot.db.record_trailers(later, 7)
+    bot.db.conn.execute("UPDATE videos SET media_type='movie', genres='[]'")
+    assert await bot.deliver(guild, {}) == 1
+    assert "Official Trailer" in sent[-1]
+    assert await bot.deliver(guild, {}) == 0  # the second teaser stays skipped
+
+
+async def test_missing_permission_does_not_lose_the_trailer(bot, monkeypatch):
+    guild = add_postable_trailer(bot)
+    forbidden = discord.Forbidden(Mock(status=403, reason="Forbidden"), "Missing Permissions")
+    channel = SimpleNamespace(name="trailers", send=AsyncMock(side_effect=forbidden))
+    monkeypatch.setattr(bot, "get_channel", lambda _id: channel)
+    monkeypatch.setattr(botmod.asyncio, "sleep", AsyncMock())
+    assert await bot.deliver(guild, {}) == 0
+    assert "Missing permission" in bot.db.get_guild(1)["last_error"]
+
+    channel.send = AsyncMock()  # an admin fixed the channel permissions
+    assert await bot.deliver(guild, {}) == 1
+    assert bot.db.get_guild(1)["last_error"] is None
+
+
+async def test_discord_outage_is_retried(bot, monkeypatch):
+    guild = add_postable_trailer(bot)
+    channel = SimpleNamespace(name="trailers", send=AsyncMock(side_effect=http_error(503)))
+    monkeypatch.setattr(bot, "get_channel", lambda _id: channel)
+    monkeypatch.setattr(botmod.asyncio, "sleep", AsyncMock())
+    assert await bot.deliver(guild, {}) == 0
+    channel.send = AsyncMock()
+    assert await bot.deliver(guild, {}) == 1
+
+
+async def test_check_ignores_servers_the_bot_left(bot, monkeypatch):
+    for gid, ref in ((1, "@Here"), (2, "@Gone")):
+        settings = bot.db.get_guild(gid)
+        settings.update(channel_id=10, youtube_channels=[ref])
+        bot.db.save_guild(settings)
+    monkeypatch.setattr(bot, "get_guild", lambda gid: object() if gid == 1 else None)
+    monkeypatch.setattr(bot, "deliver", AsyncMock(return_value=0))
+    asked = []
+
+    async def fake_fetch(session, refs, *args, **kwargs):
+        asked.extend(refs)
+        return []
+    monkeypatch.setattr(botmod, "fetch_youtube", fake_fetch)
+    await bot.run_check()
+    assert asked == ["@Here"]
+    assert (bot.data_dir / "backups").is_dir()  # the daily backup ran too
+
+
+async def test_leaving_a_server_forgets_it(bot):
+    settings = bot.db.get_guild(1)
+    settings["channel_id"] = 10
+    bot.db.save_guild(settings)
+    bot.db.add_follow(1, 7, "dune")
+    await bot.on_guild_remove(SimpleNamespace(id=1))
+    assert bot.db.all_guilds() == [] and bot.db.user_follows(1, 7) == []
+
+
+async def test_weekly_list_uses_the_servers_region(bot, monkeypatch):
+    asked = []
+
+    async def fake_releases(session, key, region, start, end):
+        asked.append(region)
+        return []
+    monkeypatch.setattr(botmod, "tmdb_releases_between", fake_releases)
+    embed = await bot.week_embed({"region": "GB", "genres_include": [], "genres_exclude": []},
+                                 datetime(2026, 12, 18).date())
+    assert asked == ["GB"] and "GB" in embed.footer.text

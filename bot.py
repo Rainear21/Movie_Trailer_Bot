@@ -23,8 +23,9 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 from db import Database
-from sources import (fetch_tmdb, fetch_youtube, guess_title, normalize_channel_ref,
-                     tmdb_classify, tmdb_movie_trailer, tmdb_releases_between, tmdb_search_movies)
+from sources import (fetch_tmdb, fetch_youtube, guess_title, is_full_trailer, keyword_in,
+                     normalize_channel_ref, tmdb_classify, tmdb_movie_trailer, tmdb_releases_between,
+                     tmdb_search_movies)
 
 BASE = Path(__file__).resolve().parent
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
@@ -34,6 +35,21 @@ BOT_PERMISSIONS = 1024 | 2048 | 16384  # View Channel, Send Messages, Embed Link
 BRAND_COLOR = 0xF2B544
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 MAX_FOLLOWER_PINGS = 40
+MOVIE_ID_PREFIX = "tmdb-id:"   # what a picked /trailer suggestion sends instead of the typed text
+CHECK_COOLDOWN = 300           # seconds between /trailers check runs in one server
+CHECK_MIN_GAP = 60             # ...and between manual checks overall, whoever asks
+
+HELP_TEXT = """**Movie trailers**
+`/trailer <movie>` - find any movie's official trailer
+`/trailers latest` - trailers recently posted here
+`/trailers upcoming` - movies out in theaters this week
+`/follow <name>` - get pinged for a movie, franchise or studio (`/unfollow`, `/following`)
+
+**For people with Manage Server**
+`/trailers setchannel` - post new trailers in a channel
+`/trailers stop` - pause posts
+`/trailers check` - look for new trailers now
+`/trailers dashboard` - studios, filters, genres, role pings and the weekly list"""
 
 
 def load_config() -> dict:
@@ -99,12 +115,13 @@ def video_matches(guild: dict, video: dict, keys: set[str]) -> bool:
         return False
     if not genres_ok(guild, video.get("genres") or []):
         return False
-    title = video["title"].lower()
-    if any(w in title for w in guild["exclude_keywords"]):
+    # Keywords match from the start of a word, so "review" doesn't block "Preview".
+    title = video["title"]
+    if any(keyword_in(w, title) for w in guild["exclude_keywords"]):
         return False
     if "tmdb" in via:  # TMDB already tells us it's a trailer or teaser
         return True
-    return not guild["include_keywords"] or any(w in title for w in guild["include_keywords"])
+    return not guild["include_keywords"] or any(keyword_in(w, title) for w in guild["include_keywords"])
 
 
 # ---------------------------------------------------------------------- formatting
@@ -163,6 +180,12 @@ def digest_due(guild: dict, local_now: datetime) -> bool:
             and guild["last_digest"] != local_now.date().isoformat())
 
 
+def picked_movie_id(value: str) -> int | None:
+    """The TMDB id when a /trailer suggestion was picked; None for typed text, even "1917" or "2012"."""
+    rest = value[len(MOVIE_ID_PREFIX):] if value.startswith(MOVIE_ID_PREFIX) else ""
+    return int(rest) if rest.isascii() and rest.isdigit() else None
+
+
 def clean_keyword(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()[:50]
 
@@ -182,12 +205,18 @@ class TrailerBot(discord.Client):
         self.port = int(os.getenv("PORT", "8080"))
         self.public_url = (os.getenv("PUBLIC_URL") or f"http://localhost:{self.port}").rstrip("/")
         self.owner_ids = {int(x) for x in re.findall(r"\d+", os.getenv("OWNER_IDS", ""))}
-        data_dir = Path(os.getenv("DATA_DIR") or BASE / "data")
-        self.db = Database(data_dir / "trailerbot.db", config)
+        self.data_dir = Path(os.getenv("DATA_DIR") or BASE / "data")
+        self.db = Database(self.data_dir / "trailerbot.db", config)
+        self.contact = os.getenv("CONTACT", "").strip() or None
+        self.restart_when_stuck = os.getenv("RESTART_WHEN_STUCK", "").strip().lower() in ("1", "true", "yes")
+        self._unhealthy_checks = 0
+        self.bad_handles: dict[str, float] = {}     # handles that don't exist -> when to retry
+        self.source_status: dict[str, dict] = {}    # YouTube ref -> how its last fetch went
+        self.manual_checks: dict[int, float] = {}   # guild id -> last /trailers check
         self.session: aiohttp.ClientSession | None = None
         self.web_runner: web.AppRunner | None = None
         self.check_lock = asyncio.Lock()
-        self.last_manual_check = 0.0
+        self.last_manual_check = float("-inf")
         self.started_at = datetime.now(timezone.utc)
         self.last_check: dict | None = None
         self.last_ok_check: datetime | None = None
@@ -252,6 +281,8 @@ class TrailerBot(discord.Client):
         self.poll.change_interval(minutes=self.poll_minutes)
         self.poll.start()
         self.digest_loop.start()
+        if self.restart_when_stuck:
+            self.watchdog.start()
 
     async def close(self):
         if self.web_runner:
@@ -262,6 +293,22 @@ class TrailerBot(discord.Client):
 
     async def on_ready(self):
         log.info("Logged in as %s in %d server(s)", self.user, len(self.guilds))
+
+    async def on_guild_remove(self, guild: discord.Guild):
+        # Fired when the bot is kicked or the server is deleted, not during Discord outages.
+        self.db.delete_guild(guild.id)
+        self.manual_checks.pop(guild.id, None)
+        log.info("Removed from server %s; its settings and follows were deleted", guild.id)
+
+    @tasks.loop(minutes=5)
+    async def watchdog(self):
+        """Exit when the bot has been stuck for a while, so Docker's restart policy brings it back."""
+        self._unhealthy_checks = 0 if self.is_healthy() else self._unhealthy_checks + 1
+        if self._unhealthy_checks >= 3:
+            log.critical("Unhealthy for %d minutes - exiting so the container restarts",
+                         5 * self._unhealthy_checks)
+            logging.shutdown()
+            os._exit(1)
 
     # ------------------------------------------------------------------ trailer checks
     @tasks.loop(minutes=15)
@@ -279,7 +326,8 @@ class TrailerBot(discord.Client):
     async def run_check(self) -> int:
         async with self.check_lock:
             started = time.monotonic()
-            guilds = self.db.active_guilds()
+            # Servers the bot has left are skipped, so their studios stop being polled.
+            guilds = [g for g in self.db.active_guilds() if self.get_guild(g["guild_id"]) is not None]
             refs: list[str] = []
             for g in guilds or [{"youtube_channels": self.config.get("youtube_channels", [])}]:
                 for ref in g["youtube_channels"]:
@@ -287,7 +335,10 @@ class TrailerBot(discord.Client):
                         refs.append(ref)
 
             cache = self.db.handle_cache()
-            found = await fetch_youtube(self.session, refs, cache, [], [], False)
+            status: dict[str, dict] = {}
+            found = await fetch_youtube(self.session, refs, cache, [], [], False,
+                                        bad=self.bad_handles, status=status)
+            self.source_status = status
             self.db.save_handle_cache(cache)
             if self.tmdb_on and (not guilds or any(g["use_tmdb"] for g in guilds)):
                 try:
@@ -301,10 +352,13 @@ class TrailerBot(discord.Client):
 
             posted = 0
             for g in guilds:
-                if self.get_guild(g["guild_id"]) is None:
-                    continue  # bot was removed from this server
                 posted += await self.deliver(g, cache)
             self.db.prune()
+            try:
+                if self.db.backup(self.data_dir / "backups"):
+                    log.info("Saved today's database backup")
+            except Exception:
+                log.exception("Database backup failed")
 
             self.last_ok_check = datetime.now(timezone.utc)
             self.last_check = {"at": self.last_ok_check, "ok": True, "error": None,
@@ -343,16 +397,21 @@ class TrailerBot(discord.Client):
         role = guild["ping_role_id"]
         # One trailer per movie: the same trailer is often on several channels and TMDB,
         # and a movie can get a teaser, trailer and international trailer on the same day.
+        # The exception: after only a teaser, the full trailer still gets posted.
         cooldown = int(self.config.get("movie_cooldown_days", 7))
-        recent = self.db.recent_movie_keys(guild["guild_id"], cooldown) if cooldown > 0 else set()
+        recent = self.db.recent_movie_keys(guild["guild_id"], cooldown) if cooldown > 0 else {}
         matching = [v for v in candidates if video_matches(guild, v, keys)]
         best = best_per_movie(matching)
         posted = 0
         for video in matching:
             if posted >= limit:
                 break
-            if cooldown > 0 and (video["movie_key"] in recent or best[video["movie_key"]] is not video):
-                continue
+            if cooldown > 0:
+                key, full = video["movie_key"], is_full_trailer(video["title"])
+                if best[key] is not video:
+                    continue
+                if key in recent and (recent[key] or not full):
+                    continue
             followers = list(self.db.followers_matching(
                 guild["guild_id"], f"{video['title']} {video['source_name']}"))[:MAX_FOLLOWER_PINGS]
             mentions = discord.AllowedMentions(
@@ -361,18 +420,20 @@ class TrailerBot(discord.Client):
             try:
                 await channel.send(format_post(video, role, followers), allowed_mentions=mentions)
             except discord.Forbidden:
-                self.db.record_post(guild["guild_id"], video["video_id"], ok=False)
+                # Not recorded as failed: once an admin fixes the permission, it is posted.
                 self.db.set_guild_error(guild["guild_id"],
                                         f"Missing permission to post in #{channel.name}. "
                                         "Give the bot View Channel, Send Messages and Embed Links there.")
                 return posted
             except discord.HTTPException as exc:
-                # Record it as failed so it isn't retried on every check.
                 log.warning("Post of %s to guild %s failed: %s", video["video_id"], guild["guild_id"], exc)
-                self.db.record_post(guild["guild_id"], video["video_id"], ok=False)
-                continue
+                if exc.status < 500:
+                    # Discord rejected the message itself; record it so it isn't retried on every check.
+                    self.db.record_post(guild["guild_id"], video["video_id"], ok=False)
+                continue  # a Discord outage (5xx) is tried again on the next check
             self.db.record_post(guild["guild_id"], video["video_id"], ok=True)
-            recent.add(video["movie_key"])
+            if cooldown > 0:
+                recent[video["movie_key"]] = recent.get(video["movie_key"], False) or full
             posted += 1
             await asyncio.sleep(1)
         if posted:
@@ -380,12 +441,13 @@ class TrailerBot(discord.Client):
         return posted
 
     # ------------------------------------------------------------------ weekly releases
-    async def releases(self, start: date, end: date) -> list[dict]:
-        key = (self.region, start, end)
+    async def releases(self, start: date, end: date, region: str | None = None) -> list[dict]:
+        region = region or self.region
+        key = (region, start, end)
         cached = self._releases_cache.get(key)
         if cached and time.monotonic() - cached[0] < 6 * 3600:
             return cached[1]
-        movies = await tmdb_releases_between(self.session, self.tmdb_key, self.region, start, end)
+        movies = await tmdb_releases_between(self.session, self.tmdb_key, region, start, end)
         self._releases_cache = {k: v for k, v in self._releases_cache.items()
                                 if time.monotonic() - v[0] < 6 * 3600}
         self._releases_cache[key] = (time.monotonic(), movies)
@@ -393,10 +455,11 @@ class TrailerBot(discord.Client):
 
     async def week_embed(self, guild: dict | None, start: date) -> discord.Embed:
         end = start + timedelta(days=6)
-        movies = await self.releases(start, end)
+        region = (guild or {}).get("region") or self.region
+        movies = await self.releases(start, end, region)
         if guild:
             movies = [m for m in movies if genres_ok(guild, m["genres"])]
-        return digest_embed(movies[:12], start, end, self.region)
+        return digest_embed(movies[:12], start, end, region)
 
     async def send_digest(self, guild: dict) -> str:
         """Post this week's releases to the server's channel. Returns 'ok' or an error code."""
@@ -488,14 +551,26 @@ def register_commands(bot: TrailerBot):
     @group.command(name="check", description="Check for new trailers right now")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def check(interaction: discord.Interaction):
-        if time.monotonic() - bot.last_manual_check < 120:
-            await interaction.response.send_message("A check just ran - try again in a couple of minutes.",
+        now = time.monotonic()
+        # Each server has its own cooldown, so one busy server can't lock out the others.
+        if now - bot.manual_checks.get(interaction.guild_id, -CHECK_COOLDOWN) < CHECK_COOLDOWN:
+            await interaction.response.send_message("This server just ran a check - try again in a few minutes.",
                                                     ephemeral=True)
             return
-        bot.last_manual_check = time.monotonic()
+        bot.manual_checks[interaction.guild_id] = now
+        if bot.check_lock.locked() or now - bot.last_manual_check < CHECK_MIN_GAP:
+            # A check covers every server, so one that just ran (or is running) covers this one too.
+            await interaction.response.send_message(
+                "A check is running or just finished - any new trailers are on their way.", ephemeral=True)
+            return
+        bot.last_manual_check = now
         await interaction.response.defer(ephemeral=True, thinking=True)
         await bot.run_check()
         await interaction.followup.send("Done - any new trailers have been posted.", ephemeral=True)
+
+    @group.command(name="help", description="What this bot can do")
+    async def help_command(interaction: discord.Interaction):
+        await interaction.response.send_message(HELP_TEXT, ephemeral=True)
 
     @group.command(name="latest", description="Show the most recently posted trailers")
     async def latest(interaction: discord.Interaction, count: app_commands.Range[int, 1, 10] = 5):
@@ -535,7 +610,7 @@ def register_commands(bot: TrailerBot):
         for m in movies:
             year = (m.get("release_date") or "")[:4]
             name = f"{m.get('title', '?')} ({year})" if year else m.get("title", "?")
-            choices.append(app_commands.Choice(name=name[:100], value=str(m["id"])))
+            choices.append(app_commands.Choice(name=name[:100], value=f"{MOVIE_ID_PREFIX}{m['id']}"))
         return choices
 
     @bot.tree.command(name="trailer", description="Find the official trailer for a movie")
@@ -549,7 +624,7 @@ def register_commands(bot: TrailerBot):
             return
         await interaction.response.defer(thinking=True)
         try:
-            movie_id = int(movie) if movie.isdigit() else None
+            movie_id = picked_movie_id(movie)
             if movie_id is None:  # typed a title without picking a suggestion
                 results = await tmdb_search_movies(bot.session, bot.tmdb_key, movie, limit=1)
                 movie_id = results[0]["id"] if results else None

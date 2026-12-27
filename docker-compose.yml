@@ -19,6 +19,7 @@ services:
     environment:
       PORT: "8080"
       DATA_DIR: /data
+      RESTART_WHEN_STUCK: "1"   # exit when checks stop or Discord stays disconnected; "restart" brings it back
     ports:
       - "8080:8080"
     volumes:

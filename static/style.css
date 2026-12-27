@@ -36,6 +36,7 @@ nav a { color: var(--text); }
 
 main { max-width: 1080px; margin: 0 auto; padding: 40px 24px 64px; }
 footer { text-align: center; color: var(--muted); font-size: .85rem; padding: 24px; border-top: 1px solid var(--line); }
+footer p { margin: 4px 0; }
 
 .btn {
   display: inline-block; background: var(--accent); color: var(--accent-ink); font-weight: 650;
@@ -101,6 +102,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .chips li { font-size: .8rem; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); }
 .chips li.ok { border-color: rgba(79, 191, 134, .5); color: var(--ok); }
 .chips li.pending { color: var(--muted); }
+.chips li.bad { border-color: rgba(229, 103, 95, .5); color: var(--bad); }
 
 .save-bar { position: sticky; bottom: 0; padding: 12px 0; background: linear-gradient(transparent, var(--bg) 40%); }
 
@@ -159,3 +161,7 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 99px; }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .server-cell { display: flex; align-items: center; gap: 10px; }
 .server-cell img, .server-cell .initials { width: 26px; height: 26px; border-radius: 8px; font-size: .7rem; flex: none; }
+
+.prose { max-width: 720px; margin-top: 24px; }
+.prose h2 { font-size: 1.05rem; margin: 24px 0 6px; }
+.prose li { margin-bottom: 6px; }

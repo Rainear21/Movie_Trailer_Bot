@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -58,11 +59,24 @@ def parse_iso(value: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def keyword_in(keyword: str, title: str) -> bool:
+    """True when a word in the title starts with the keyword.
+
+    "review" matches "Review" and "Reviews" but not "Preview"; "trailer" matches "Trailers".
+    """
+    return re.search(r"(?<!\w)" + re.escape(keyword.strip()), title, re.I) is not None
+
+
 def is_trailer(title: str, include: list[str], exclude: list[str]) -> bool:
-    t = title.lower()
-    if any(word.lower() in t for word in exclude):
+    if any(keyword_in(word, title) for word in exclude):
         return False
-    return not include or any(word.lower() in t for word in include)
+    return not include or any(keyword_in(word, title) for word in include)
+
+
+def is_full_trailer(title: str) -> bool:
+    """A full trailer rather than a teaser (a "teaser trailer" counts as a teaser)."""
+    t = title.lower()
+    return "trailer" in t and "teaser" not in t
 
 
 # --------------------------------------------------------------------------- YouTube
@@ -113,49 +127,76 @@ def normalize_channel_ref(ref: str) -> tuple[str | None, str | None]:
     return None, ref if ref.startswith("@") else "@" + ref
 
 
-async def resolve_channel(session, ref: str, cache: dict) -> str | None:
+BAD_HANDLE_RETRY_SECONDS = 6 * 3600
+
+
+async def resolve_channel(session, ref: str, cache: dict, bad: dict | None = None) -> str | None:
+    """Channel ID for a handle. `bad` remembers handles that don't exist, so a typo
+    isn't looked up again on every check (handle -> time.monotonic() to retry at)."""
     channel_id, handle = normalize_channel_ref(ref)
     if channel_id:
         return channel_id
     key = handle.lower()
     if key in cache:
         return cache[key]
+    if bad is not None and bad.get(key, 0) > time.monotonic():
+        raise LookupError("No YouTube channel with this handle was found")
     async with session.get(f"https://www.youtube.com/{handle}") as resp:
+        if resp.status == 404:
+            if bad is not None:
+                bad[key] = time.monotonic() + BAD_HANDLE_RETRY_SECONDS
+            raise LookupError("No YouTube channel with this handle was found")
         if resp.status != 200:
-            log.warning("Could not look up YouTube handle %s (HTTP %s)", handle, resp.status)
-            return None
+            raise RuntimeError(f"YouTube returned HTTP {resp.status} for the channel page")
         html = await resp.text()
     channel_id = extract_channel_id(html)
-    if channel_id:
-        cache[key] = channel_id
-        log.info("Resolved %s -> %s", handle, channel_id)
-    else:
-        log.warning("No channel ID found on page for %s - check the handle in config.json", handle)
+    if not channel_id:
+        if bad is not None:
+            bad[key] = time.monotonic() + BAD_HANDLE_RETRY_SECONDS
+        raise LookupError("No YouTube channel with this handle was found")
+    cache[key] = channel_id
+    log.info("Resolved %s -> %s", handle, channel_id)
     return channel_id
 
 
 async def fetch_youtube(session, refs: list[str], cache: dict, include, exclude,
-                        skip_shorts: bool) -> list[Trailer]:
-    results: list[Trailer] = []
-    for ref in refs:
-        try:
-            channel_id = await resolve_channel(session, ref, cache)
-            if not channel_id:
-                continue
-            url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    log.warning("Feed for %s returned HTTP %s", ref, resp.status)
-                    continue
-                xml_text = await resp.text()
-            for item in parse_youtube_feed(xml_text, channel_id):
-                if skip_shorts and "/shorts/" in item.url:
-                    continue
-                if is_trailer(item.title, include, exclude):
-                    results.append(item)
-        except Exception as exc:  # one bad channel shouldn't stop the rest
-            log.warning("YouTube source %s failed: %s", ref, exc)
-    return results
+                        skip_shorts: bool, bad: dict | None = None,
+                        status: dict | None = None) -> list[Trailer]:
+    """Fetch every channel's feed, a few at a time. `status` (ref -> dict) is filled in
+    with how each source did, for the owner page."""
+    sem = asyncio.Semaphore(5)
+
+    async def one(ref: str) -> list[Trailer]:
+        async with sem:
+            try:
+                channel_id = await resolve_channel(session, ref, cache, bad)
+                url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"YouTube feed returned HTTP {resp.status}")
+                    xml_text = await resp.text()
+                items = [item for item in parse_youtube_feed(xml_text, channel_id)
+                         if not (skip_shorts and "/shorts/" in item.url)
+                         and is_trailer(item.title, include, exclude)]
+            except Exception as exc:  # one bad channel shouldn't stop the rest
+                if not isinstance(exc, LookupError) or ref.lower() not in _warned_refs:
+                    log.warning("YouTube source %s failed: %s", ref, exc)
+                    _warned_refs.add(ref.lower())
+                if status is not None:
+                    status[ref] = {"ok": False, "error": str(exc) or type(exc).__name__,
+                                   "at": datetime.now(timezone.utc)}
+                return []
+            _warned_refs.discard(ref.lower())
+            if status is not None:
+                status[ref] = {"ok": True, "error": None, "at": datetime.now(timezone.utc),
+                               "name": items[0].source_name if items else None}
+            return items
+
+    batches = await asyncio.gather(*(one(ref) for ref in refs))
+    return [item for batch in batches for item in batch]
+
+
+_warned_refs: set[str] = set()  # bad handles already logged, so the log isn't flooded
 
 
 # --------------------------------------------------------------------------- TMDB
@@ -271,23 +312,46 @@ async def tmdb_movie_trailer(session, api_key: str, movie_id: int) -> tuple[dict
 
 # --------------------------------------------------------------------------- movie vs series
 
-_TRAILER_WORDS = re.compile(
-    r"\b(official|final|new|exclusive|international|teaser|trailer|clip|tv spot|spot|"
-    r"first look|sneak peek|announcement|reveal|\#\d+|\d+(st|nd|rd|th)?)\b", re.I)
+_JARGON = (r"official|final|new|exclusive|international|main|teaser|trailer|clip|tv spot|spot|"
+           r"first look|sneak peek|announcement|reveal|now playing|hd|4k")
+_TRAILER_WORDS = re.compile(rf"\b({_JARGON})\b", re.I)
+# "... Official Trailer 2" at the end of a part that also holds the movie name.
+_TRAILING_JARGON = re.compile(rf"^(.+?)(\s+({_JARGON}))*\s+(trailer|teaser)(\s+#?\d+)?\s*$", re.I)
+
+
+def _is_jargon(part: str) -> bool:
+    """'Official Trailer #2' is jargon; 'Final Destination' and '2012' are not."""
+    rest, found = _TRAILER_WORDS.subn(" ", part)
+    return found > 0 and not re.sub(r"[\d#\s:.!\-–—]+", "", rest)
 
 
 def guess_title(video_title: str) -> str:
     """Pull the movie/show name out of a YouTube title like 'SUPERMAN | Official Trailer | HBO'."""
     title = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", video_title)  # drop (2026), [HD] etc.
-    parts = [p.strip() for p in re.split(r"\s+[|\-–—]\s+|\s*\|\s*", title) if p.strip()]
-    # Use the first part that still has words left after removing trailer jargon.
-    for part in parts:
-        if _TRAILER_WORDS.sub(" ", part).strip(" :-–—"):
-            # "Official Trailer: Dune" style - keep the side after the colon.
-            if ":" in part and not _TRAILER_WORDS.sub(" ", part.split(":", 1)[0]).strip():
-                part = part.split(":", 1)[1]
-            return re.sub(r"\s+", " ", part).strip(" :-–—")
-    return video_title.strip()
+    pipes = [p.strip() for p in title.split("|") if p.strip()]
+    if len(pipes) > 1:
+        # "Mission: Impossible - The Final Reckoning | Teaser": the dash is part of the name.
+        part = next((p for p in pipes if not _is_jargon(p)), None)
+    else:
+        parts = [p.strip() for p in re.split(r"\s+[\-–—]\s+", title) if p.strip()]
+        start = next((i for i, p in enumerate(parts) if not _is_jargon(p)), None)
+        part = parts[start] if start is not None else None
+        if part is not None:
+            # "Name - Subtitle - Official Trailer": keep the subtitle when jargon follows it.
+            end = start + 1
+            while end < len(parts) and not _is_jargon(parts[end]):
+                end += 1
+            if end < len(parts):
+                part = " - ".join(parts[start:end])
+    if part is None:
+        return video_title.strip()
+    # "Official Trailer: Dune" style - keep the side after the colon.
+    if ":" in part and _is_jargon(part.split(":", 1)[0]):
+        part = part.split(":", 1)[1]
+    m = _TRAILING_JARGON.match(part)  # "Zootopia 2 Trailer" -> "Zootopia 2"
+    if m:
+        part = m.group(1)
+    return re.sub(r"\s+", " ", part).strip(" :-–—") or video_title.strip()
 
 
 _SERIES_HINT = re.compile(r"\b(season\s*\d+|series|episode|docuseries|miniseries|anime)\b", re.I)
