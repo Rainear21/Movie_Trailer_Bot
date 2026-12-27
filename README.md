@@ -43,7 +43,7 @@ as environment variables on the host, and set `PUBLIC_URL` to the host's https a
 
 ### Option A: Any Linux server with Docker (VPS, home server, Raspberry Pi)
 
-`docker-compose.yml` builds the bot straight from this GitHub repo, so the server
+`docker-compose.yml` runs the image that GitHub publishes from this repo, so the server
 only needs two files: `docker-compose.yml` and your `.env`.
 
 ```bash
@@ -55,15 +55,36 @@ docker compose up -d
 docker compose logs -f
 ```
 
-**To update:** run `docker compose up -d` again. Each time, it downloads the latest
-code from the `main` branch and rebuilds. Settings are kept in the `trailerbot-data` volume.
+**To update:** run `docker compose pull && docker compose up -d`, or let
+[HomeBot](#updating-with-homebot) do it. Settings are kept in the `trailerbot-data` volume.
 
 The dashboard is served on port **8080**. Open that port on the server's firewall and
 set `PUBLIC_URL` to the address people will use (for example `http://your-server-ip:8080`),
 then add `<PUBLIC_URL>/callback` under OAuth2 → Redirects in the Discord Developer Portal.
 
-Building from GitHub only works while the repo is public. For a private repo,
-clone it and change `context:` in `docker-compose.yml` to `.`.
+#### Switching from the old build-from-GitHub setup
+
+In the compose file on the server, delete the `build:` block (with its `context:` line), the
+`pull_policy:` line and the old `image:` line, and put this in their place:
+
+```yaml
+    image: ghcr.io/rainear21/movie-trailer-bot:latest
+```
+
+Leave the rest as it is, and keep the file in the same folder: Docker names the data volume
+after the folder. Then run `docker compose pull && docker compose up -d`.
+
+#### Updating with HomeBot
+
+1. HomeBot has to see the bot's compose file at its real path. If the bot's folder is not inside
+   HomeBot's `STACK_DIR`, add a line such as `- /Movie_Discord_Bot:/Movie_Discord_Bot:ro` to the
+   volumes in HomeBot's own compose file and run `docker compose up -d` there. This isn't needed
+   for a server that HomeBot reaches over SSH.
+2. In HomeBot, press **Find Containers** and add `trailerbot`.
+3. Set its health URL to `http://<server's LAN address>:8080/ping`, so a bad update is rolled back.
+
+If HomeBot can't read the image, it is still private. Make it public under the package's
+settings on GitHub, or add a ghcr.io login in HomeBot (Settings, Private registries).
 
 ### Option B: Railway / Render / Fly.io
 
@@ -202,7 +223,11 @@ The bot's version is in `version.py`. It is shown on `/ping`, at the bottom of e
 page and in `/trailers help`, so after an update you can check that the new version is running.
 Raise it with every change: the last number for fixes, the middle one for new features.
 
-`requirements.txt` pins exact versions, so a rebuild can't pick up an untested release.
+Every push to `main` that passes the tests publishes `ghcr.io/rainear21/movie-trailer-bot:latest`
+for Intel/AMD and ARM, plus a numbered tag such as `1.1.0.42` to pin. The fourth number is the
+build number. It goes up by itself, so every build counts as a new version.
+
+`requirements.txt` pins exact versions, so a build can't pick up an untested release.
 GitHub runs the tests on every pull request and push to `main`, and Dependabot opens a pull
 request once a month with newer versions.
 

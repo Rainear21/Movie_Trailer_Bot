@@ -1,18 +1,16 @@
 # Runs the trailer bot and its dashboard on port 8080.
 #
-# Every `docker compose up -d` downloads the latest code from GitHub and rebuilds,
-# so updating the bot is just running that command again. Your settings are kept
-# in the "trailerbot-data" volume and survive updates.
+# GitHub publishes a new image after every change to the code. To update the bot, run
+#   docker compose pull && docker compose up -d
+# or let HomeBot do it. Your settings are kept in the "trailerbot-data" volume and
+# survive updates.
 #
 # All you need on the server is this file and a filled-in .env next to it.
 
 services:
   trailerbot:
-    build:
-      context: https://github.com/Rainear21/Movie_Trailer_Bot.git#main
-      # To build from a local copy of the code instead, use:  context: .
-    pull_policy: build          # rebuild from the latest code on every `up`
-    image: movie-trailer-bot:latest
+    image: ghcr.io/rainear21/movie-trailer-bot:latest
+    # To build from a local copy of the code instead, replace the line above with:  build: .
     container_name: movie-trailer-bot
     restart: unless-stopped
     env_file: .env
